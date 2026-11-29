@@ -1,10 +1,16 @@
 #include "../include/pmm.h"
+
+#include "alloc_percpu.h"
 #include "../x64/cpu.h"
 #include "../include/printk.h"
 #include "../init/memblock_init.h"
 #include "../x64/numa_node.h"
 
 buddy_system_t buddy_system;
+
+PERCPU pcp_pageset_t pcp_pageset = {
+    .high = 2,
+};                    /* Buddy Per-CPU 页帧本地缓存 */
 
 // =========================================================================
 // 内部辅助：原子引用计数递减 & 标志位安全重置
@@ -183,7 +189,7 @@ void pcp_init_cpu(void) {
     uint64 irq_flags;
     local_irq_save(&irq_flags);
 
-    pcp_pageset_t *pcp = &this_ccb()->pcp;
+    pcp_pageset_t *pcp = this_cpu_ptr(&pcp_pageset);
     uint8 local_nid = THIS_CCB->numa_node;
     if (local_nid >= buddy_system.active_nodes) {
         local_nid = 0;
@@ -217,7 +223,7 @@ void pcp_drain_local(void) {
     uint64 irq_flags;
     local_irq_save(&irq_flags);
 
-    pcp_pageset_t *pcp = &this_ccb()->pcp;
+    pcp_pageset_t *pcp = this_cpu_ptr(&pcp_pageset);
     if (pcp->high > 0 && pcp->count > 0) {
         pcp_drain_batch(pcp, pcp->count);
     }
@@ -249,7 +255,7 @@ page_t *alloc_pages_node(uint32 order, uint8 target_nid) {
         uint64 irq_flags;
         local_irq_save(&irq_flags);
 
-        pcp_pageset_t *pcp = &this_ccb()->pcp;
+        pcp_pageset_t *pcp = this_cpu_ptr(&pcp_pageset);
 
         if (pcp->high > 0) {
             // 低水位检测：缓存已空，持锁 1 次批量进货 batch 个页
@@ -363,7 +369,7 @@ void free_pages(page_t *page) {
         uint64 irq_flags;
         local_irq_save(&irq_flags);
 
-        pcp_pageset_t *pcp = &this_ccb()->pcp;
+        pcp_pageset_t *pcp = this_cpu_ptr(&pcp_pageset);
 
         if (pcp->high > 0 && pcp->nid == nid) {
             if (page->flags & ((1ULL << PG_BUDDY) | (1ULL << PG_PCP))) {

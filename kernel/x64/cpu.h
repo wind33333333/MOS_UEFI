@@ -3,7 +3,6 @@
 #include "irq_dispatcher.h"
 #include "moslib.h"
 #include "msr.h"
-#include "pmm.h"
 #include "rbtree.h"
 #include "vmm.h"
 #include "../time/time_core.h"
@@ -180,7 +179,6 @@ typedef struct cpu_control_block_t {
     uint32          fundamental_mhz;        /* 标称基础主频 (MHz) */
     uint32          maximum_mhz;            /* 最大睿频 (MHz) */
     uint32          bus_mhz;                /* 总线基准频率 (MHz) */
-    pcp_pageset_t   pcp;                    /* Buddy Per-CPU 页帧本地缓存 */
 } __attribute__((aligned(64))) cpu_control_block_t;
 
 #ifndef PERCPU_WINDOW_SHIFT
@@ -199,6 +197,8 @@ typedef struct cpu_control_block_t {
 static inline cpu_control_block_t *this_ccb(void) {
     return THIS_CCB->self;
 }
+
+#define THIS_CPU(offset) ((__seg_gs *)offset)
 
 /* 将动态 alloc_percpu 返回的逻辑偏移量还原为当前核的常规线性指针 */
 static inline void *this_cpu_ptr(void *offset) {

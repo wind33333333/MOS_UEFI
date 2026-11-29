@@ -127,6 +127,9 @@ boolean alloc_percpu_early_init(uint64 vaddr_base,
         pcpu_mask_set(g_pcpu_uninit_mask, d);
     }
 
+    asm_wrmsr(GS_BASE_MSR,vaddr_base);
+    THIS_CCB->self = (void*)vaddr_base;
+
     g_pcpu_early_ready = TRUE;
     return TRUE;
 }

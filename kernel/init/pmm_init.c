@@ -1,5 +1,6 @@
 #include "pmm.h"
 #include "pmm_init.h"
+#include "../mm/alloc_percpu.h"
 #include "memblock_init.h"
 #include "slub.h"
 #include "printk.h"
@@ -217,6 +218,8 @@ static void vmemmap_init(void) {
     }
 }
 
+extern pcp_pageset_t pcp_pageset;
+
 // =========================================================================
 // 伙伴系统 NUMA 感知初始化 (锁初始化 + 路由表预计算 + 专用交接引擎)
 // =========================================================================
@@ -297,6 +300,10 @@ void buddy_system_init(void) {
     kernel_space.ops.phys_to_page = pa_to_page;
     kernel_space.ops.phys_to_virt = pa_to_va;
     kernel_space.ops.virt_to_phys = va_to_pa;
+
+    alloc_percpu_dynamic_enable();
+    pcp_pageset_t *pcp = this_cpu_ptr(&pcp_pageset);
+    list_head_init(&pcp->list);
 
     // 7. 打印各激活 NUMA 节点接管到的空闲内存统计，便于启动期核验
     uint64 total_free_pages = 0;

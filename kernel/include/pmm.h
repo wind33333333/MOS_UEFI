@@ -80,7 +80,6 @@ typedef struct{
     uint32      high;            // 高水位阈值：count 达到 high 时触发批量回流；0 表示本核 PCP 未启用
     uint32      batch;           // 单次填充 / 回流的批量页数
     uint8       nid;             // 缓存所属的本地 NUMA Node ID (初始化时固化，避免热路径反复推导)
-    uint8       _pad[3];
     uint64      alloc_hits;      // 统计：快路径命中次数 (便于性能调优观测)
     uint64      free_hits;       // 统计：快路径回收次数
 } pcp_pageset_t;

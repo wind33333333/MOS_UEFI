@@ -16,6 +16,7 @@
 #include "../x64/apic_time.h"
 #include "../include/bus.h"
 #include "intr_init.h"
+#include "pmm.h"
 #include "slub.h"
 #include "../mm/alloc_percpu.h"
 #include "../include/ioapic.h"
@@ -111,12 +112,7 @@ void user_test_payload(void) {
 
 task_t *user_task;
 
-
-
-PERCPU uint64 ii = 0xcULL;
-PERCPU_ALIGNED(64) uint64 yy = 0xbULL;
-PERCPU_FIRST uint64 xx = 0xFULL ; /* 或指定下标：{ [1] = 0xFULL } */
-
+PERCPU_FIRST cpu_control_block_t ccb = {0};
 
 void kernel_init(void) {
     asm_mem_set(_start_bss,0x0,_end_bss-_start_bss);    //初始化bss段
@@ -130,17 +126,13 @@ void kernel_init(void) {
     numa_node_init();                                           //numa节点初始化
     kpage_table_init();                                         //初始化正式内核页表
 
-
-    uint64 percpu_load = (uint64)_init_percpu_static_va;
-    uint64 percpu_size = _end_percpu_static - _start_percpu_static;
-
-    uint64* i = &ii;
-    uint64* x = &xx;
-    uint64* y = &yy;
-
-
-    alloc_percpu_early_init(vm_layout.percpu_vaddr_start,(void*)_init_percpu_static_va,percpu_size,cpu_topo.nr_possible_cpus);
+    alloc_percpu_early_init(vm_layout.percpu_vaddr_start,(void*)_init_percpu_static_va,_end_percpu_static - _start_percpu_static,cpu_topo.nr_possible_cpus);
     buddy_system_init();                                        //初始化伙伴系统
+    page_t *p = alloc_pages(0);
+    uint64 *i = pa_to_va(page_to_pa(p));
+    free_pages(p);
+    page_t *p1 = alloc_pages(0);
+
     slub_init();                                                //初始化slub内存分配器
     vmalloc_init();                                             //初始化vmalloc
 
