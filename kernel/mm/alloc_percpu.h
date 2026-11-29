@@ -11,7 +11,7 @@
  * 静态 Per-CPU 变量声明与定义宏（放于 kernel/x64/cpu.h）
  * ========================================================================= */
 
-/* 置顶变量（专用于将 cpu_control_block_t 锁在偏移 0） */
+/* 置顶变量（锁在偏移 0） */
 #define PERCPU_FIRST            __attribute__((section(".percpu_first")))
 
 /* 常规静态 Per-CPU 变量（同时支持定义与 extern 声明） */

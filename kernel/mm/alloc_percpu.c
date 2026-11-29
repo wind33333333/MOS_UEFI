@@ -749,9 +749,7 @@ void alloc_percpu_get_stats(pcpu_stats_t *out_stats) {
  * ========================================================================= */
 
 uint32 pcpu_arch_cpu_to_node(uint32 cpu_id) {
-    /* TODO: 对接你 numa_node.h / cpu_topo 中的逻辑 CPU -> NUMA 节点查询函数 */
-    (void)cpu_id;
-    return 0U;
+    return cpu_lid_to_numa_lid(cpu_id);
 }
 
 void *pcpu_arch_phys_to_virt(uint64 phys_addr) {
