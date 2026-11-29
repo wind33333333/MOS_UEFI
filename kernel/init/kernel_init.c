@@ -133,6 +133,8 @@ void kernel_init(void) {
     free_pages(p);
     page_t *p1 = alloc_pages(0);
 
+    uint64* per_c = alloc_percpu(uint64);
+
     slub_init();                                                //初始化slub内存分配器
     vmalloc_init();                                             //初始化vmalloc
 

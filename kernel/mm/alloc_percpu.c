@@ -196,13 +196,13 @@ static boolean pcpu_activate_dir(uint32 dir_idx) {
     pcpu_dir_entry_t *dir = &g_pcpu_dir[dir_idx];
 
     /* 申请第 1 张 4 KB order-0 页：独立存放 alloc_map (32768 bit) */
-    uint64 alloc_phys = pcpu_arch_buddy_alloc_page_node(0U);
+    uint64 alloc_phys = pcpu_arch_buddy_alloc_page_node(THIS_CCB->numa_node);
     if (alloc_phys == 0ULL) {
         return FALSE;
     }
 
     /* 申请第 2 张 4 KB order-0 页：独立存放 bound_map (32768 bit)，失败即回滚第 1 张 */
-    uint64 bound_phys = pcpu_arch_buddy_alloc_page_node(0U);
+    uint64 bound_phys = pcpu_arch_buddy_alloc_page_node(THIS_CCB->numa_node);
     if (bound_phys == 0ULL) {
         pcpu_arch_buddy_free_page(alloc_phys);
         return FALSE;
