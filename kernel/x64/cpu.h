@@ -1,5 +1,4 @@
 #pragma once
-#include "../mm/alloc_percpu.h"
 #include "gdt_tss.h"
 #include "irq_dispatcher.h"
 #include "moslib.h"
@@ -184,6 +183,11 @@ typedef struct cpu_control_block_t {
     pcp_pageset_t   pcp;                    /* Buddy Per-CPU 页帧本地缓存 */
 } __attribute__((aligned(64))) cpu_control_block_t;
 
+#ifndef PERCPU_WINDOW_SHIFT
+#define PERCPU_WINDOW_SHIFT     27U
+#define PERCPU_WINDOW_SIZE      (1ULL << PERCPU_WINDOW_SHIFT) /* 128 MB 单核固定窗口 */
+#endif
+
 /* =========================================================================
  * %gs Per-CPU 寻址与 GS_BASE 寄存器内联原语
  * ========================================================================= */
@@ -204,6 +208,13 @@ static inline void *this_cpu_ptr(void *offset) {
 /* 按逻辑核心号获取任意核心的 CCB 线性地址 (使用 64 位乘法防大核数溢出) */
 static inline cpu_control_block_t *cpu_lid_by_ccb(uint32 lid) {
     return (cpu_control_block_t *)(vm_layout.percpu_vaddr_start + (uint64)lid * PERCPU_WINDOW_SIZE);
+}
+
+/* 跨核 Per-CPU 指针换算：与 cpu_lid_by_ccb / set_gs_base 共用 128 MB 窗口步长 */
+static inline void *per_cpu_ptr(void *offset, uint32 cpu) {
+    return (void *)(vm_layout.percpu_vaddr_start +
+                    (((uint64)cpu) << PERCPU_WINDOW_SHIFT) +
+                    (uint64)offset);
 }
 
 static inline uint64 asm_rdgsbase(void) {

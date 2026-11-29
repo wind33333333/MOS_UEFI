@@ -39,33 +39,24 @@ SECTIONS
        /* 暴力吸入 init 文件的常量和字符串 */
        *init.o(.rodata .rodata.*)
        *init_*.o(.rodata .rodata.*)
-       . = ALIGN(4096);
-       _end_init_rodata = .;
     }
 
-    /* 2.5 Per-CPU 静态变量模板段 (VMA=0 偏移，LMA 嵌入 Init 丢弃区) */
-    . = ALIGN(4096);
-    _percpu_load = .;
-    .data..percpu 0x0 : AT(_percpu_load)
+    /* 2.5 Per-CPU 静态变量模板段 (VMA=0 偏移，LMA 紧贴只读区末尾共享只读保护) */
+    _init_percpu_static_va = .;
+    _init_percpu_static 0x0 : AT(_init_percpu_static_va)
     {
-       _percpu_start = .;
-       /* 偏移 0 固定保留给高频核心控制块 / self_base，避免普通静态变量地址等于 NULL(0) */
-       *(.data..percpu..first)
-       /* 4KB 页对齐静态 Per-CPU 变量（无此类变量时自动零填充） */
-       *(.data..percpu..page_aligned)
-       . = ALIGN(64);
-       /* 64B 缓存行对齐与常规静态 Per-CPU 变量 */
-       *(.data..percpu..cacheline_aligned)
-       *(.data..percpu)
-       *(.data..percpu.*)
-       . = ALIGN(64);
-       _percpu_end = .;
+       _start_percpu_static = .;
+       *(.percpu_first)
+       *(.percpu_aligned)
+       *(.percpu)
+       _end_percpu_static = .;
     }
-    _percpu_size = _percpu_end - _percpu_start;
-    /* 恢复位置计数器到高半区 Init 丢弃区，并按 4KB 对齐，与 .init_data 页隔离 */
-    . = ALIGN(_percpu_load + SIZEOF(.data..percpu), 4096);
 
-    /* 3. 内核初始化数据段（显式 AT 重置 LMA == VMA，避免继承上一段的 VMA/LMA 偏移差） */
+    /* 恢复高半区位置计数器并按 4 KB 对齐，作为整个 Init 只读区（含模板）的终点 */
+    . = ALIGN(_init_percpu_static_va + SIZEOF(_init_percpu_static), 4096);
+    _end_init_rodata = .;
+
+    /* 3. 内核初始化数据段（显式 AT 重置 LMA == VMA） */
     .init_data : AT(ADDR(.init_data))
     {
        _start_init_data = .;

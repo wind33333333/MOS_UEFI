@@ -1,62 +1,19 @@
 #include "../mm/alloc_percpu_internal.h"
+#include "memblock_init.h"
 
 /* =========================================================================
- * 内部辅助：前 2 MB PMD 硬件大页模式初始化（静态区 + 前部热点动态区）
- * 返回值：
- *   0  : 成功
- *   1  : 尚未建立任何大页映射即失败（允许安全降级到 4 KB 模式）
- *   2  : 已部分建立 2 MB PMD 映射后中途失败（不可直接覆盖 4 KB，需上层报错）
+ * 早期 memblock 按 NUMA 节点分配钩子（仅启动期使用，随 .init_text 一并回收）
  * ========================================================================= */
-static uint32 pcpu_init_huge_mode(const void *template_vaddr,
-                                  uint64 static_size,
-                                  uint64 huge_bytes) {
-    uint32 huge_pages_per_cpu = (uint32)(huge_bytes >> PCPU_HUGE_SHIFT);
-    boolean any_mapped = FALSE;
-    uint32 cpu;
-    uint32 h;
-
-    for (cpu = 0U; cpu < g_pcpu_nr_cpus; cpu++) {
-        uint32 node = pcpu_arch_cpu_to_node(cpu);
-        uint64 cpu_va_base = pcpu_cpu_off_to_va(cpu, 0ULL);
-
-        /* 按 2 MB 逐张向本地 NUMA 的 memblock 申请，避免跨物理内存空洞失败 */
-        for (h = 0U; h < huge_pages_per_cpu; h++) {
-            uint64 phys = pcpu_arch_memblock_alloc_node(PCPU_HUGE_SIZE,
-                                                        PCPU_HUGE_SIZE,
-                                                        node);
-            if (phys == 0ULL) {
-                pcpu_arch_log_warn("percpu: 2MB huge alloc failed", (uint64)cpu, (uint64)h);
-                return any_mapped ? 2U : 1U;
-            }
-
-            /* 经内核直接映射清零整张 2 MB 大页 */
-            pcpu_memzero(pcpu_arch_phys_to_virt(phys), PCPU_HUGE_SIZE);
-
-            /* 建立 2 MB PMD 硬件大页映射（省掉该核前 2 MB 所需的 PT 页表） */
-            uint64 vaddr = cpu_va_base + (((uint64)h) << PCPU_HUGE_SHIFT);
-            if (!pcpu_arch_vmm_map_2m(vaddr, phys)) {
-                pcpu_arch_log_warn("percpu: vmm_map_2m failed", vaddr, phys);
-                return any_mapped ? 2U : 1U;
-            }
-            any_mapped = TRUE;
-        }
-
-        /* 复制编译期 .data..percpu 静态初始模板到该核起始位置 */
-        if (static_size > 0ULL && template_vaddr != NULL) {
-            pcpu_memcpy((void *)cpu_va_base, template_vaddr, static_size);
-        }
-    }
-
-    return 0U;
+uint64 pcpu_arch_memblock_alloc_node(uint64 size, uint64 align, uint32 node_id) {
+     return memblock_alloc_node(size, align, (uint8)node_id);
 }
 
 /* =========================================================================
- * 内部辅助：小内存或大页不可用时的 4 KB 按需降级初始化（仅挂载静态段）
+ * 纯 4 KB 页静态区初始化：为所有可能核心按本地 NUMA 挂载静态页并拷贝模板
  * ========================================================================= */
-static boolean pcpu_init_4k_fallback_mode(const void *template_vaddr,
-                                          uint64 static_size) {
-    uint64 static_aligned = pcpu_align_up_u64(static_size, PCPU_PAGE_SIZE);
-    uint32 static_pages   = (uint32)(static_aligned >> PCPU_PAGE_SHIFT);
+static boolean pcpu_init_static_4k(const void *template_vaddr,
+                                   uint64 static_size,
+                                   uint32 static_pages) {
     uint32 cpu;
     uint32 pg;
 
@@ -64,12 +21,14 @@ static boolean pcpu_init_4k_fallback_mode(const void *template_vaddr,
         uint32 node = pcpu_arch_cpu_to_node(cpu);
         uint64 cpu_va_base = pcpu_cpu_off_to_va(cpu, 0ULL);
 
+        /* 逐页向该核本地 NUMA 的 memblock 申请 4 KB 物理页并清零映射 */
         for (pg = 0U; pg < static_pages; pg++) {
             uint64 phys = pcpu_arch_memblock_alloc_node(PCPU_PAGE_SIZE,
                                                         PCPU_PAGE_SIZE,
                                                         node);
             if (phys == 0ULL) {
-                pcpu_arch_log_warn("percpu: 4KB static memblock OOM", (uint64)cpu, (uint64)pg);
+                pcpu_arch_log_warn("percpu: 4KB static memblock OOM",
+                                   (uint64)cpu, (uint64)pg);
                 return FALSE;
             }
 
@@ -77,11 +36,12 @@ static boolean pcpu_init_4k_fallback_mode(const void *template_vaddr,
 
             uint64 vaddr = cpu_va_base + (((uint64)pg) << PCPU_PAGE_SHIFT);
             if (!pcpu_arch_vmm_map_4k(vaddr, phys)) {
-                pcpu_arch_log_warn("percpu: vmm_map_4k failed", vaddr, phys);
+                pcpu_arch_log_warn("percpu: 4KB static vmm map failed", vaddr, phys);
                 return FALSE;
             }
         }
 
+        /* 若提供了 .data..percpu 初始模板，则将非零初值复制到本核起始地址 */
         if (static_size > 0ULL && template_vaddr != NULL) {
             pcpu_memcpy((void *)cpu_va_base, template_vaddr, static_size);
         }
@@ -93,15 +53,15 @@ static boolean pcpu_init_4k_fallback_mode(const void *template_vaddr,
 /* =========================================================================
  * 对外初始化接口
  * ========================================================================= */
+
 boolean alloc_percpu_early_init(uint64 vaddr_base,
                                 const void *template_vaddr,
                                 uint64 static_size,
-                                uint32 nr_cpus,
-                                uint64 total_ram_bytes) {
+                                uint32 nr_cpus) {
     uint32 d;
 
-    /* 校验：基址必须 2 MB 对齐，核数有效，静态段不超过窗口一半 */
-    if (vaddr_base == 0ULL || (vaddr_base & (PCPU_HUGE_SIZE - 1ULL)) != 0ULL) {
+    /* 1. 入参校验：基址必须 4 KB 对齐，核数非 0，静态段不超过单核窗口一半 */
+    if (vaddr_base == 0ULL || (vaddr_base & (PCPU_PAGE_SIZE - 1ULL)) != 0ULL) {
         return FALSE;
     }
     if (nr_cpus == 0U || static_size >= (PERCPU_WINDOW_SIZE >> 1)) {
@@ -112,59 +72,58 @@ boolean alloc_percpu_early_init(uint64 vaddr_base,
     g_pcpu_nr_cpus    = nr_cpus;
 
     /*
-     * 计算动态区起始目录号：
-     * 向上对齐到 128 KB 目录边界且恒 >= 1，
-     * 保证 alloc_percpu_align() 永远不会返回偏移 0（避免与 NULL 冲突）。
+     * 2. 计算静态区实际所需 4 KB 页数与动态区精确起点：
+     *    - 若 static_size == 0：仍保留偏移 0 的 8 字节作为 NULL 防护位，避免动态分配返回 0；
+     *    - 若 static_size > 0 ：向上按 8 字节对齐，紧随静态区最后一个变量之后立即纳入动态区。
      */
-    uint32 first_dyn = (uint32)(pcpu_align_up_u64(static_size, (uint64)PCPU_BMAP_SPAN_SIZE)
-                                >> PCPU_BMAP_SPAN_SHIFT);
-    if (first_dyn == 0U) {
-        first_dyn = 1U;
-    }
-    g_pcpu_first_dyn_dir = first_dyn;
+    uint64 static_aligned_4k = pcpu_align_up_u64(static_size, PCPU_PAGE_SIZE);
+    uint32 static_pages      = (uint32)(static_aligned_4k >> PCPU_PAGE_SHIFT);
+    uint64 static_end_off    = (static_size == 0ULL)
+                                   ? (uint64)PCPU_MIN_ALLOC_SIZE
+                                   : pcpu_align_up_u64(static_size, (uint64)PCPU_MIN_ALLOC_SIZE);
 
-    /* 判断是否满足前 2 MB 热点 PMD 大页的内存充裕阈值 */
-    boolean want_huge = (total_ram_bytes >= (((uint64)nr_cpus) * PCPU_HUGE_RAM_PER_CPU_MIN))
-                            ? TRUE
-                            : FALSE;
-    uint32 huge_ret = 1U; /* 默认按未启用大页处理 */
-
-    if (want_huge) {
-        uint64 huge_bytes = (static_size == 0ULL)
-                                ? PCPU_HUGE_SIZE
-                                : pcpu_align_up_u64(static_size, PCPU_HUGE_SIZE);
-        if (huge_bytes < PERCPU_WINDOW_SIZE) {
-            huge_ret = pcpu_init_huge_mode(template_vaddr, static_size, huge_bytes);
-            if (huge_ret == 0U) {
-                g_pcpu_huge_dir_end = (uint32)(huge_bytes >> PCPU_BMAP_SPAN_SHIFT);
-            } else if (huge_ret == 2U) {
-                /* 已部分写入 2 MB PMD 项后中途 OOM，直接返回致命失败避免页表冲突 */
-                return FALSE;
-            }
-        }
-    }
-
-    if (huge_ret != 0U) {
-        /* 内存偏小或首个大页即失败时，平滑降级为 4 KB 按需挂载模式 */
-        g_pcpu_huge_dir_end = 0U;
-        if (!pcpu_init_4k_fallback_mode(template_vaddr, static_size)) {
-            return FALSE;
-        }
+    /* 3. 纯 4 KB 页映射所有核心的静态区 */
+    if (!pcpu_init_static_4k(template_vaddr, static_size, static_pages)) {
+        return FALSE;
     }
 
     /*
-     * 初始化一级目录项与未激活掩码：
-     * 1. [first_dyn_dir, 1024) 初始全部未激活（bmap == NULL，占 0 字节位图内存）；
-     * 2. 落入前 2 MB 大页区内的目录将 populated_map 预置为全 1（0xFFFFFFFF），
-     *    后续分配零页表开销、释放永不卸载。
+     * 4. 划分目录状态，将静态末页余量及所在 256 KB 目录剩余空间纳入动态管理：
+     *    - [0, tail_dir)      : 100% 被静态区填满的完整目录，不加入动态掩码
+     *    - tail_dir           : 静态尾混合目录（若 tail_static_bits > 0），记录已预映射的静态页掩码，
+     *                           加入 uninit_mask 待首次动态分配时懒激活并复用剩余空间
+     *    - (tail_dir, 512)    : 纯动态未激活目录，populated_map = 0，加入 uninit_mask
      */
-    for (d = g_pcpu_first_dyn_dir; d < PCPU_DIR_COUNT; d++) {
-        g_pcpu_dir[d].bmap          = NULL;
-        g_pcpu_dir[d].populated_map = (d < g_pcpu_huge_dir_end) ? 0xFFFFFFFFU : 0U;
-        g_pcpu_dir[d].free_bits     = 0U;
-        g_pcpu_dir[d].first_free    = 0U;
-        g_pcpu_dir[d].high_water    = 0U;
-        g_pcpu_dir[d].contig_hint   = 0U;
+    uint32 tail_dir         = (uint32)(static_end_off >> PCPU_BMAP_SPAN_SHIFT);
+    uint32 tail_static_bits = (uint32)((static_end_off & (uint64)PCPU_BMAP_SPAN_MASK)
+                                       >> PCPU_MIN_ALLOC_SHIFT);
+
+    g_pcpu_static_end_off       = static_end_off;
+    g_pcpu_tail_dir             = tail_dir;
+    g_pcpu_tail_static_bits     = tail_static_bits;
+    g_pcpu_first_dyn_dir        = tail_dir;
+    g_pcpu_stat_static_4k_pages = static_pages;
+
+    /* 清空全局目录表与掩码 */
+    pcpu_memzero(g_pcpu_dir, (uint64)sizeof(g_pcpu_dir));
+    pcpu_memzero(g_pcpu_avail_mask, (uint64)sizeof(g_pcpu_avail_mask));
+    pcpu_memzero(g_pcpu_uninit_mask, (uint64)sizeof(g_pcpu_uninit_mask));
+
+    /* 标记被静态区完全占满的前置目录 */
+    for (d = 0U; d < tail_dir; d++) {
+        g_pcpu_dir[d].populated_map = ~0ULL;
+    }
+
+    /* 配置静态尾混合目录中已被 memblock 映射好的 4 KB 页位图 */
+    uint32 tail_static_pages = static_pages - (tail_dir * PCPU_PAGES_PER_DIR);
+    if (tail_static_pages > 0U) {
+        g_pcpu_dir[tail_dir].populated_map = (tail_static_pages >= 64U)
+                                                 ? (~0ULL)
+                                                 : ((1ULL << tail_static_pages) - 1ULL);
+    }
+
+    /* 从 tail_dir 到 511 全部注册为未激活的动态候选目录 */
+    for (d = tail_dir; d < PCPU_DIR_COUNT; d++) {
         pcpu_mask_set(g_pcpu_uninit_mask, d);
     }
 
