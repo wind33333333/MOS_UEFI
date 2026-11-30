@@ -7,7 +7,7 @@
 
 extern vm_space_t kernel_space;
 
-/* 批量回收空页时的栈上物理页帧暂存上限（512 B 栈空间，零堆依赖，大幅压缩跨核 TLB IPI 次数） */
+/* 批量回收空页时的栈上暂存物理页帧上限（512 B 栈空间，零堆依赖，大幅减少跨核 IPI 次数） */
 #define PCPU_RECLAIM_BATCH_MAX  64U
 
 /* =========================================================================
@@ -37,7 +37,7 @@ void alloc_percpu_setup_cpu_gs(uint32 cpu_id) {
 }
 
 /* =========================================================================
- * 1. 位图检索原语（64 位字级快速跳过，无未定义移位）
+ * 1. 位图检索原语（64 位字级快速跳过，杜绝未定义移位）
  * ========================================================================= */
 
 /* 在 [start, total_bits) 内查找下一个值为 0 的位，未找到返回 total_bits */
@@ -86,7 +86,7 @@ static uint32 bitmap_find_next_one(const uint64 *map, uint32 total_bits, uint32 
 
 /*
  * 在 [0, limit_bit) 内逆向查找最高位为 1 的下标，全 0 时返回 limit_bit。
- * 用于释放高水位末端对象时精确回退 high_water，确保尾部空闲区间始终无漂移。
+ * 释放目录顶端对象时精确回退 high_water，恢复 O(1) Bump 快路径。
  */
 static uint32 bitmap_find_prev_one(const uint64 *map, uint32 limit_bit) {
     if (limit_bit == 0U) {
@@ -132,8 +132,8 @@ static uint32 mask_find_next_one_range(const uint64 *mask, uint32 start, uint32 
 
 /*
  * 单缓存行（64 B = 8 个 uint64）无分支判空：
- * 检查目录内第 pg 张 4 KB 页对应的 512 bit 是否全部为 0。
- * 注：静态页前置保留位恒为 1，此处必定返回 FALSE，天然保护静态物理页不被回收。
+ * 检查目录内第 pg 张 4 KB 页对应的 512 bit 是否全为 0。
+ * 注：静态页前置保留位恒为 1，此处必定返回 FALSE，绝不会误回收 memblock 静态页。
  */
 static inline boolean pcpu_page_is_empty(const uint64 *alloc_map, uint32 pg) {
     uint32 base = pg << 3;
@@ -145,13 +145,13 @@ static inline boolean pcpu_page_is_empty(const uint64 *alloc_map, uint32 pg) {
 }
 
 /* =========================================================================
- * 2. 纯动态目录双位图页懒激活与卸载（完全统一逻辑，无静态尾分支）
+ * 2. 纯动态目录双位图页懒激活与卸载（完全统一逻辑，零静态特判）
  * ========================================================================= */
 
 static boolean pcpu_activate_dir(uint32 dir_idx) {
     pcpu_dir_entry_t *dir = &g_pcpu.dirs[dir_idx];
 
-    /* 申请 2 张独立 4 KB order-0 页（走当前核 PCP 快路径，分别存 alloc_map / bound_map） */
+    /* 申请 2 张独立 4 KB order-0 页（走本核 PCP 快路径，分别存 alloc_map / bound_map） */
     uint64 alloc_phys = pcpu_arch_buddy_alloc_page_node(THIS_CCB->numa_node);
     if (alloc_phys == 0ULL) {
         return FALSE;
@@ -207,7 +207,7 @@ static void pcpu_deactivate_dir(uint32 dir_idx) {
 }
 
 /* =========================================================================
- * 3. 纯 4 KB 数据页按需 NUMA 挂载（含跨目录 OOM 原子回滚）与批量回收
+ * 3. 纯 4 KB 数据页按需 NUMA 挂载（含 OOM 原子回滚）与批量回收
  * ========================================================================= */
 
 static void pcpu_rollback_pages(uint32 dir_idx, uint64 rollback_mask,
@@ -243,19 +243,15 @@ static void pcpu_rollback_pages(uint32 dir_idx, uint64 rollback_mask,
 }
 
 /*
- * 按需为目录内 [pg_start, pg_end] 尚未挂载的 4 KB 页向各核本地 NUMA 批页并映射；
- * 若 out_newly_pop 非 NULL，传出本次新挂载的页掩码，供跨目录第二段 OOM 时整体回滚。
+ * 按需为目录内 [pg_start, pg_end] 尚未挂载的 4 KB 页向各核本地 NUMA 批页并映射。
+ * 不在此处做整页清零，改为仅在提交阶段对目标对象区间精确清零，避免冷页写放大。
  */
-static boolean pcpu_populate_range(uint32 dir_idx, uint32 pg_start, uint32 pg_end,
-                                   uint64 *out_newly_pop) {
+static boolean pcpu_populate_range(uint32 dir_idx, uint32 pg_start, uint32 pg_end) {
     pcpu_dir_entry_t *dir = &g_pcpu.dirs[dir_idx];
     uint32 cnt            = (pg_end - pg_start) + 1U;
     uint64 range_mask     = (cnt >= 64U) ? (~0ULL) : (((1ULL << cnt) - 1ULL) << pg_start);
     uint64 missing_mask   = range_mask & (~dir->populated_map);
 
-    if (out_newly_pop != NULL) {
-        *out_newly_pop = 0ULL;
-    }
     if (missing_mask == 0ULL) {
         return TRUE;
     }
@@ -277,8 +273,6 @@ static boolean pcpu_populate_range(uint32 dir_idx, uint32 pg_start, uint32 pg_en
                 return FALSE;
             }
 
-            pcpu_memzero(pcpu_arch_phys_to_virt(phys), PCPU_PAGE_SIZE);
-
             uint64 vaddr = pcpu_cpu_off_to_va(cpu, pg_off);
             if (!pcpu_arch_vmm_map_4k(vaddr, phys)) {
                 pcpu_arch_buddy_free_page(phys);
@@ -292,9 +286,6 @@ static boolean pcpu_populate_range(uint32 dir_idx, uint32 pg_start, uint32 pg_en
     }
 
     dir->populated_map |= newly_pop_mask;
-    if (out_newly_pop != NULL) {
-        *out_newly_pop = newly_pop_mask;
-    }
     return TRUE;
 }
 
@@ -338,12 +329,12 @@ static void pcpu_unpopulate_pages(uint32 dir_idx, uint64 unmap_mask) {
 }
 
 /* =========================================================================
- * 4. 前端紧凑对齐搜索与单/跨目录提交引擎
+ * 4. 单个 256 KB 目录内搜索与提交分配逻辑（不跨目录拼接）
  * ========================================================================= */
 
 /*
- * 在单个已激活目录内查找满足对齐与长度要求的最低地址空闲区间：
- * 找到返回 TRUE 并写出 *out_pos；找不到返回 FALSE 并同步收紧 contig_hint。
+ * 在已激活目录内查找满足对齐和长度要求的最低地址连续空闲位：
+ * 找到返回 TRUE 并写出 *out_pos；找不到返回 FALSE（全扫后将 contig_hint 收紧至精确值）。
  */
 static boolean pcpu_find_in_dir(pcpu_dir_entry_t *dir,
                                 uint32 need_bits,
@@ -355,7 +346,7 @@ static boolean pcpu_find_in_dir(pcpu_dir_entry_t *dir,
 
     uint32 align_mask = align_bits - 1U;
 
-    /* O(1) Bump 极速路径：高水位下方无任何空洞，直接按对齐推进 */
+    /* O(1) Bump 极速路径：高水位下方无空洞，直接按对齐推进，免访 4 KB alloc_map */
     if (dir->first_free == dir->high_water) {
         uint32 aligned_pos = ((uint32)dir->high_water + align_mask) & (~align_mask);
         if (aligned_pos + need_bits <= PCPU_BMAP_BITS) {
@@ -365,7 +356,7 @@ static boolean pcpu_find_in_dir(pcpu_dir_entry_t *dir,
         return FALSE;
     }
 
-    /* 低地址优先扫描：填补靠前碎片空洞，并顺带测得精确最大连续空洞 */
+    /* 低地址优先扫描：优先填充靠前碎片空洞，并顺带测量精确最大连续空洞 */
     const uint64 *alloc_map = dir->alloc_map;
     uint32 pos     = (uint32)dir->first_free;
     uint32 max_run = 0U;
@@ -393,60 +384,36 @@ static boolean pcpu_find_in_dir(pcpu_dir_entry_t *dir,
     return FALSE;
 }
 
-/*
- * 检查目录尾部 [high_water, 32768) 能否作为跨目录分配的对齐起点：
- * 仅当对齐后的起始位真正落在本目录内（aligned_pos < 32768）且本目录余量不足（part1 < need_bits）
- * 时返回 TRUE，拆出本目录尾段 part1 与下一目录头段 part2。
- */
-static inline boolean pcpu_calc_tail_span(const pcpu_dir_entry_t *dir,
-                                          uint32 need_bits,
-                                          uint32 align_bits,
-                                          uint32 *out_pos,
-                                          uint32 *out_part1,
-                                          uint32 *out_part2) {
-    uint32 tail_start = (uint32)dir->high_water;
-    if (tail_start >= PCPU_BMAP_BITS) {
-        return FALSE;
-    }
-
-    uint32 align_mask  = align_bits - 1U;
-    uint32 aligned_pos = (tail_start + align_mask) & (~align_mask);
-    if (aligned_pos >= PCPU_BMAP_BITS) {
-        /* 尾部剩余空间连对齐起点都放不下，应直接从下一目录偏移 0 起步 */
-        return FALSE;
-    }
-
-    uint32 part1 = PCPU_BMAP_BITS - aligned_pos;
-    if (part1 >= need_bits) {
-        return FALSE;
-    }
-
-    *out_pos   = aligned_pos;
-    *out_part1 = part1;
-    *out_part2 = need_bits - part1;
-    return TRUE;
-}
-
-/* 检查已激活目录头部 [0, len) 是否完全空闲，供跨目录衔接判定 */
-static inline boolean pcpu_dir_head_is_free(const pcpu_dir_entry_t *next_dir, uint32 len) {
-    if (next_dir->first_free > 0U || (uint32)next_dir->free_bits < len) {
-        return FALSE;
-    }
-    return (bitmap_find_next_one(next_dir->alloc_map, len, 0U) == len) ? TRUE : FALSE;
-}
-
-/* 提交单个目录内一段分配切片的位图与游标更新 */
-static void pcpu_mark_dir_alloc(uint32 dir_idx, uint32 pos, uint32 bits, boolean set_bound_end) {
+/* 在单个目录 dir_idx 的 alloc_pos 处执行 4 KB 按需挂载、对象精确清零与双位图提交 */
+static boolean pcpu_commit_in_dir(uint32 dir_idx, uint32 alloc_pos, uint32 need_bits) {
     pcpu_dir_entry_t *dir = &g_pcpu.dirs[dir_idx];
 
-    bitmap_set_range(dir->alloc_map, pos, bits);
-    if (set_bound_end) {
-        bitmap_set_bit(dir->bound_map, pos + bits - 1U);
+    uint32 end_bit_incl = alloc_pos + need_bits - 1U;
+    uint32 pg_start     = alloc_pos >> PCPU_BITS_PER_PAGE_SHIFT;
+    uint32 pg_end       = end_bit_incl >> PCPU_BITS_PER_PAGE_SHIFT;
+
+    /* 第一步：保证跨及的 4 KB 物理页均已按本地 NUMA 挂载就绪（失败自动回滚，不脏位图） */
+    if (!pcpu_populate_range(dir_idx, pg_start, pg_end)) {
+        return FALSE;
     }
 
-    dir->free_bits = (uint16)(dir->free_bits - (uint16)bits);
-    if (pos + bits > (uint32)dir->high_water) {
-        dir->high_water = (uint16)(pos + bits);
+    /* 第二步：全核精确清零本次对象区间（兼顾新挂载页与复用空洞的全 0 语义） */
+    uint64 obj_off   = (((uint64)dir_idx) << PCPU_BMAP_SPAN_SHIFT) +
+                       (((uint64)alloc_pos) << PCPU_MIN_ALLOC_SHIFT);
+    uint64 obj_bytes = ((uint64)need_bits) << PCPU_MIN_ALLOC_SHIFT;
+    uint32 cpu;
+    for (cpu = 0U; cpu < g_pcpu.nr_cpus; cpu++) {
+        pcpu_memzero((void *)pcpu_cpu_off_to_va(cpu, obj_off), obj_bytes);
+    }
+
+    /* 第三步：提交双位图（alloc_map 置满区间，bound_map 仅置对象末位） */
+    bitmap_set_range(dir->alloc_map, alloc_pos, need_bits);
+    bitmap_set_bit(dir->bound_map, end_bit_incl);
+
+    /* 第四步：维护目录摘要游标 */
+    dir->free_bits = (uint16)(dir->free_bits - (uint16)need_bits);
+    if (alloc_pos + need_bits > (uint32)dir->high_water) {
+        dir->high_water = (uint16)(alloc_pos + need_bits);
     }
 
     if (dir->free_bits == 0U) {
@@ -454,10 +421,10 @@ static void pcpu_mark_dir_alloc(uint32 dir_idx, uint32 pos, uint32 bits, boolean
         dir->contig_hint = 0U;
         pcpu_mask_clear(g_pcpu.avail_mask, dir_idx);
     } else {
-        if (pos == (uint32)dir->first_free) {
+        if (alloc_pos == (uint32)dir->first_free) {
             dir->first_free = (uint16)bitmap_find_next_zero(dir->alloc_map,
                                                             PCPU_BMAP_BITS,
-                                                            pos + bits);
+                                                            alloc_pos + need_bits);
         }
         if (dir->first_free == dir->high_water) {
             dir->contig_hint = (uint16)(PCPU_BMAP_BITS - dir->high_water);
@@ -465,58 +432,13 @@ static void pcpu_mark_dir_alloc(uint32 dir_idx, uint32 pos, uint32 bits, boolean
             dir->contig_hint = dir->free_bits;
         }
     }
-}
-
-/*
- * 统一提交单目录（part2 == 0）或跨两目录（part2 > 0）的对象分配：
- * 先按本地 NUMA 挂载全部跨及的 4 KB 页（任意步骤 OOM 均原子回滚），再全核清零并提交双位图。
- */
-static boolean pcpu_commit_span(uint32 dir_idx, uint32 alloc_pos, uint32 part1, uint32 part2) {
-    uint32 pg0_start  = alloc_pos >> PCPU_BITS_PER_PAGE_SHIFT;
-    uint32 pg0_end    = (alloc_pos + part1 - 1U) >> PCPU_BITS_PER_PAGE_SHIFT;
-    uint64 newly_pop0 = 0ULL;
-
-    /* 第一步：挂载首目录跨及的 4 KB 页 */
-    if (!pcpu_populate_range(dir_idx, pg0_start, pg0_end, &newly_pop0)) {
-        return FALSE;
-    }
-
-    /* 第二步：若跨入下一目录，挂载次目录头部 4 KB 页；失败时连同首目录新页一并回滚 */
-    if (part2 > 0U) {
-        uint32 pg1_end = (part2 - 1U) >> PCPU_BITS_PER_PAGE_SHIFT;
-        if (!pcpu_populate_range(dir_idx + 1U, 0U, pg1_end, NULL)) {
-            if (newly_pop0 != 0ULL) {
-                g_pcpu.dirs[dir_idx].populated_map &= (~newly_pop0);
-                pcpu_rollback_pages(dir_idx, newly_pop0, 0U, 0U);
-            }
-            return FALSE;
-        }
-    }
-
-    /* 第三步：窗口内相邻目录虚拟地址严格连续，一次全核清零整个对象区间 */
-    uint64 obj_off   = (((uint64)dir_idx) << PCPU_BMAP_SPAN_SHIFT) +
-                       (((uint64)alloc_pos) << PCPU_MIN_ALLOC_SHIFT);
-    uint64 obj_bytes = ((uint64)(part1 + part2)) << PCPU_MIN_ALLOC_SHIFT;
-    uint32 cpu;
-    for (cpu = 0U; cpu < g_pcpu.nr_cpus; cpu++) {
-        pcpu_memzero((void *)pcpu_cpu_off_to_va(cpu, obj_off), obj_bytes);
-    }
-
-    /* 第四步：提交双位图（跨目录对象仅在次目录真实末位打 bound_map 结束标记） */
-    pcpu_mark_dir_alloc(dir_idx, alloc_pos, part1, (part2 == 0U) ? TRUE : FALSE);
-    if (part2 > 0U) {
-        pcpu_mark_dir_alloc(dir_idx + 1U, 0U, part2, TRUE);
-    }
 
     g_pcpu.stat_alloc_bytes += obj_bytes;
     return TRUE;
 }
 
-/*
- * 第一轮分配（零新目录激活，低地址靠前优先）：
- * 依次扫描所有已激活目录，先尝试目录内分配；放不下但尾部可对齐时，尝试跨接到已激活的下一目录头部。
- */
-static uint64 pcpu_try_active_alloc(uint32 need_bits, uint32 align_bits, boolean *out_oom) {
+/* 第一轮：低地址优先扫描所有已激活目录（包含初始化时已挂载双位图的静态尾目录） */
+static uint64 pcpu_try_active_dirs(uint32 need_bits, uint32 align_bits, boolean *out_oom) {
     uint32 dir_idx = 0U;
 
     while (dir_idx < PCPU_DIR_COUNT) {
@@ -525,27 +447,9 @@ static uint64 pcpu_try_active_alloc(uint32 need_bits, uint32 align_bits, boolean
             break;
         }
 
-        pcpu_dir_entry_t *dir = &g_pcpu.dirs[dir_idx];
         uint32 alloc_pos = 0U;
-
-        /* 1. 优先在当前目录内部低地址分配 */
-        if (pcpu_find_in_dir(dir, need_bits, align_bits, &alloc_pos)) {
-            if (!pcpu_commit_span(dir_idx, alloc_pos, need_bits, 0U)) {
-                *out_oom = TRUE;
-                return 0ULL;
-            }
-            return (((uint64)dir_idx) << PCPU_BMAP_SPAN_SHIFT) +
-                   (((uint64)alloc_pos) << PCPU_MIN_ALLOC_SHIFT);
-        }
-
-        /* 2. 当前目录尾部可对齐且下一目录已激活且头部空闲：无缝跨接，消灭边界空洞 */
-        uint32 part1 = 0U;
-        uint32 part2 = 0U;
-        if ((dir_idx + 1U) < PCPU_DIR_COUNT &&
-            g_pcpu.dirs[dir_idx + 1U].alloc_map != NULL &&
-            pcpu_calc_tail_span(dir, need_bits, align_bits, &alloc_pos, &part1, &part2) &&
-            pcpu_dir_head_is_free(&g_pcpu.dirs[dir_idx + 1U], part2)) {
-            if (!pcpu_commit_span(dir_idx, alloc_pos, part1, part2)) {
+        if (pcpu_find_in_dir(&g_pcpu.dirs[dir_idx], need_bits, align_bits, &alloc_pos)) {
+            if (!pcpu_commit_in_dir(dir_idx, alloc_pos, need_bits)) {
                 *out_oom = TRUE;
                 return 0ULL;
             }
@@ -560,111 +464,30 @@ static uint64 pcpu_try_active_alloc(uint32 need_bits, uint32 align_bits, boolean
 }
 
 /*
- * 第二轮分配（按需激活最低地址新目录，仍严格保持向前端靠拢）：
- * 若新目录的前驱目录处于激活态且尾部存在可对齐余量，则从前驱目录尾部对齐起跳、溢出部分落入新目录头部；
- * 仅当前驱目录已满或无法满足对齐起点时，才直接从新目录偏移 0 分配。
+ * 第二轮：所有已激活目录剩余空间均不足时，直接开辟最低地址新目录并从偏移 0 分配。
+ * 注：偏移 0 天然满足任意 2 的幂对齐且 need_bits <= 4096 < 32768，无需再扫位图。
  */
-static uint64 pcpu_try_expand_alloc(uint32 need_bits, uint32 align_bits) {
-    uint32 next_idx = mask_find_next_one_range(g_pcpu.uninit_mask, 0U, PCPU_DIR_COUNT);
-    if (next_idx >= PCPU_DIR_COUNT) {
+static uint64 pcpu_try_uninit_dir(uint32 need_bits) {
+    uint32 dir_idx = mask_find_next_one_range(g_pcpu.uninit_mask, 0U, PCPU_DIR_COUNT);
+    if (dir_idx >= PCPU_DIR_COUNT) {
         return 0ULL; /* 128 MB 虚拟窗口全部耗尽 */
     }
 
-    uint32 start_dir = next_idx;
-    uint32 alloc_pos = 0U;
-    uint32 part1     = need_bits;
-    uint32 part2     = 0U;
-
-    /* 优先尝试向前驱激活目录的尾部靠拢衔接 */
-    if (next_idx > 0U && g_pcpu.dirs[next_idx - 1U].alloc_map != NULL) {
-        uint32 tail_pos   = 0U;
-        uint32 tail_part1 = 0U;
-        uint32 tail_part2 = 0U;
-        if (pcpu_calc_tail_span(&g_pcpu.dirs[next_idx - 1U],
-                                need_bits, align_bits,
-                                &tail_pos, &tail_part1, &tail_part2)) {
-            start_dir = next_idx - 1U;
-            alloc_pos = tail_pos;
-            part1     = tail_part1;
-            part2     = tail_part2;
-        }
-    }
-
-    if (!pcpu_activate_dir(next_idx)) {
+    if (!pcpu_activate_dir(dir_idx)) {
         return 0ULL; /* Buddy 位图页 OOM */
     }
 
-    if (!pcpu_commit_span(start_dir, alloc_pos, part1, part2)) {
-        /* 数据页挂载失败：立即归还刚激活的 2 张位图页，确保零泄漏 */
-        pcpu_deactivate_dir(next_idx);
+    if (!pcpu_commit_in_dir(dir_idx, 0U, need_bits)) {
+        /* 物理数据页挂载失败：立即归还刚激活的 2 张位图页，确保零泄漏 */
+        pcpu_deactivate_dir(dir_idx);
         return 0ULL;
     }
 
-    return (((uint64)start_dir) << PCPU_BMAP_SPAN_SHIFT) +
-           (((uint64)alloc_pos) << PCPU_MIN_ALLOC_SHIFT);
+    return ((uint64)dir_idx) << PCPU_BMAP_SPAN_SHIFT;
 }
 
 /* =========================================================================
- * 5. 单目录切片释放辅助（统一空页回收与空目录卸载）
- * ========================================================================= */
-
-static void pcpu_free_dir_slice(uint32 dir_idx,
-                                uint32 bit_start,
-                                uint32 bit_count,
-                                boolean clear_bound_end) {
-    pcpu_dir_entry_t *dir = &g_pcpu.dirs[dir_idx];
-    uint32 bit_end_incl   = bit_start + bit_count - 1U;
-
-    /* 1. 清零双位图 */
-    bitmap_clear_range(dir->alloc_map, bit_start, bit_count);
-    if (clear_bound_end) {
-        bitmap_clear_bit(dir->bound_map, bit_end_incl);
-    }
-
-    /* 2. 维护空闲计数与精确高水位（释放顶端对象时逆向紧缩 high_water） */
-    dir->free_bits = (uint16)(dir->free_bits + (uint16)bit_count);
-    if (bit_start < (uint32)dir->first_free) {
-        dir->first_free = (uint16)bit_start;
-    }
-    if ((bit_end_incl + 1U) == (uint32)dir->high_water) {
-        uint32 prev_one = bitmap_find_prev_one(dir->alloc_map, bit_start);
-        dir->high_water = (prev_one < bit_start) ? (uint16)(prev_one + 1U) : 0U;
-    }
-    dir->contig_hint = (dir->first_free == dir->high_water)
-                           ? (uint16)(PCPU_BMAP_BITS - dir->high_water)
-                           : dir->free_bits;
-    pcpu_mask_set(g_pcpu.avail_mask, dir_idx);
-
-    /* 3. 单缓存行空页检测与批量回收（含静态前置位的页恒非空，绝不误释放） */
-    uint32 pg_start   = bit_start >> PCPU_BITS_PER_PAGE_SHIFT;
-    uint32 pg_end     = bit_end_incl >> PCPU_BITS_PER_PAGE_SHIFT;
-    uint64 unmap_mask = 0ULL;
-    uint32 pg;
-
-    for (pg = pg_start; pg <= pg_end; pg++) {
-        if ((dir->populated_map & (1ULL << pg)) != 0ULL &&
-            pcpu_page_is_empty(dir->alloc_map, pg)) {
-            unmap_mask |= (1ULL << pg);
-        }
-    }
-
-    if (unmap_mask != 0ULL) {
-        dir->populated_map &= (~unmap_mask);
-        pcpu_unpopulate_pages(dir_idx, unmap_mask);
-    }
-
-    /*
-     * 4. 统一空目录懒卸载：
-     *    仅当目录全部 32768 bit 均为空闲时才归还 2 张位图页给 Buddy。
-     *    静态尾目录因前置静态位永久置 1，free_bits 恒 < 32768，天然永不触发停用。
-     */
-    if ((uint32)dir->free_bits == PCPU_BMAP_BITS) {
-        pcpu_deactivate_dir(dir_idx);
-    }
-}
-
-/* =========================================================================
- * 6. 对外动态分配、释放与统计接口
+ * 5. 对外动态分配、释放与统计接口
  * ========================================================================= */
 
 void *alloc_percpu_align(uint64 size, uint64 align) {
@@ -694,12 +517,9 @@ void *alloc_percpu_align(uint64 size, uint64 align) {
 
     pcpu_arch_lock();
 
-    /* 第一轮：优先复用已有激活目录（含目录内空洞与相邻已激活目录的尾部跨接） */
-    result_off = pcpu_try_active_alloc(need_bits, align_bits, &oom);
-
-    /* 第二轮：现有激活目录确无可用空间时，按需激活新目录并优先与前驱尾部无缝衔接 */
+    result_off = pcpu_try_active_dirs(need_bits, align_bits, &oom);
     if (result_off == 0ULL && !oom) {
-        result_off = pcpu_try_expand_alloc(need_bits, align_bits);
+        result_off = pcpu_try_uninit_dir(need_bits);
     }
 
     pcpu_arch_unlock();
@@ -713,7 +533,7 @@ void free_percpu(void *ptr) {
 
     uint64 off = (uint64)ptr;
 
-    /* 1. O(1) 基础合法性校验：越界、未按 8 B 对齐、误释放静态区 */
+    /* 1. O(1) 基础合法性校验：越界、非 8 B 对齐、误释放静态区 */
     if (off >= PERCPU_WINDOW_SIZE || (off & ((uint64)PCPU_MIN_ALLOC_SIZE - 1ULL)) != 0ULL) {
         pcpu_arch_log_warn("percpu: free invalid or unaligned ptr", off, 0ULL);
         return;
@@ -735,64 +555,80 @@ void free_percpu(void *ptr) {
         return;
     }
 
-    /* 2. 带外校验：拦截重复释放（Double-Free） */
+    /* 2. 带外安全校验：拦截重复释放（Double-Free） */
     if (!bitmap_test_bit(dir->alloc_map, bit_start)) {
         pcpu_arch_log_warn("percpu: double free detected", off, (uint64)bit_start);
         pcpu_arch_unlock();
         return;
     }
 
-    /* 3. 带外校验：拦截指向对象内部的野指针（兼容跨目录对象恰好落在次目录 bit 0 的场景） */
-    if (bit_start > 0U) {
-        if (bitmap_test_bit(dir->alloc_map, bit_start - 1U) &&
-            !bitmap_test_bit(dir->bound_map, bit_start - 1U)) {
-            pcpu_arch_log_warn("percpu: interior wild pointer free detected", off, (uint64)bit_start);
-            pcpu_arch_unlock();
-            return;
-        }
-    } else if (dir_idx > 0U) {
-        pcpu_dir_entry_t *prev_dir = &g_pcpu.dirs[dir_idx - 1U];
-        if (prev_dir->alloc_map != NULL &&
-            bitmap_test_bit(prev_dir->alloc_map, PCPU_BMAP_BITS - 1U) &&
-            !bitmap_test_bit(prev_dir->bound_map, PCPU_BMAP_BITS - 1U)) {
-            pcpu_arch_log_warn("percpu: cross-dir interior wild pointer detected", off, (uint64)dir_idx);
-            pcpu_arch_unlock();
-            return;
-        }
+    /* 3. 带外安全校验：拦截指向对象内部的野指针（前一位已占但无结束边界标记） */
+    if (bit_start > 0U &&
+        bitmap_test_bit(dir->alloc_map, bit_start - 1U) &&
+        !bitmap_test_bit(dir->bound_map, bit_start - 1U)) {
+        pcpu_arch_log_warn("percpu: interior wild pointer free detected", off, (uint64)bit_start);
+        pcpu_arch_unlock();
+        return;
     }
 
-    /* 4. O(1) 查 bound_map 还原对象长度（自动识别单目录与跨目录对象） */
+    /* 4. O(1) 查本目录 bound_map 定位对象末位并精确还原长度 */
     uint32 bit_end_incl = bitmap_find_next_one(dir->bound_map, PCPU_BMAP_BITS, bit_start);
-    uint32 part1        = 0U;
-    uint32 part2        = 0U;
-
-    if (bit_end_incl < PCPU_BMAP_BITS) {
-        /* 常规单目录对象 */
-        part1 = (bit_end_incl - bit_start) + 1U;
-    } else {
-        /* 本目录无结束标记：说明对象跨接到了 dir_idx + 1 头部 */
-        if ((dir_idx + 1U) >= PCPU_DIR_COUNT || g_pcpu.dirs[dir_idx + 1U].alloc_map == NULL) {
-            pcpu_arch_log_warn("percpu: cross-dir bound_map corrupted", off, (uint64)bit_start);
-            pcpu_arch_unlock();
-            return;
-        }
-        uint32 next_end_incl = bitmap_find_next_one(g_pcpu.dirs[dir_idx + 1U].bound_map,
-                                                    PCPU_BMAP_BITS, 0U);
-        if (next_end_incl >= PCPU_BMAP_BITS) {
-            pcpu_arch_log_warn("percpu: next-dir bound_map corrupted", off, (uint64)(dir_idx + 1U));
-            pcpu_arch_unlock();
-            return;
-        }
-        part1 = PCPU_BMAP_BITS - bit_start;
-        part2 = next_end_incl + 1U;
+    if (bit_end_incl >= PCPU_BMAP_BITS) {
+        pcpu_arch_log_warn("percpu: bound_map corrupted", off, (uint64)bit_start);
+        pcpu_arch_unlock();
+        return;
     }
 
-    /* 5. 释放对应目录切片并同步扣减总分配字节数 */
-    g_pcpu.stat_alloc_bytes -= (((uint64)(part1 + part2)) << PCPU_MIN_ALLOC_SHIFT);
+    uint32 bit_count = (bit_end_incl - bit_start) + 1U;
 
-    pcpu_free_dir_slice(dir_idx, bit_start, part1, (part2 == 0U) ? TRUE : FALSE);
-    if (part2 > 0U) {
-        pcpu_free_dir_slice(dir_idx + 1U, 0U, part2, TRUE);
+    /* 5. 清零双位图并维护空闲计数、精确高水位与可用掩码 */
+    bitmap_clear_range(dir->alloc_map, bit_start, bit_count);
+    bitmap_clear_bit(dir->bound_map, bit_end_incl);
+
+    dir->free_bits = (uint16)(dir->free_bits + (uint16)bit_count);
+    if (bit_start < (uint32)dir->first_free) {
+        dir->first_free = (uint16)bit_start;
+    }
+    if ((bit_end_incl + 1U) == (uint32)dir->high_water) {
+        uint32 prev_one = bitmap_find_prev_one(dir->alloc_map, bit_start);
+        dir->high_water = (prev_one < bit_start) ? (uint16)(prev_one + 1U) : 0U;
+    }
+    dir->contig_hint = (dir->first_free == dir->high_water)
+                           ? (uint16)(PCPU_BMAP_BITS - dir->high_water)
+                           : dir->free_bits;
+    pcpu_mask_set(g_pcpu.avail_mask, dir_idx);
+
+    g_pcpu.stat_alloc_bytes -= (((uint64)bit_count) << PCPU_MIN_ALLOC_SHIFT);
+
+    /*
+     * 6. 单缓存行空页检测与批量回收：
+     *    纯动态 4 KB 页一旦全空立即解除映射 + 刷 TLB + 归还 Buddy；
+     *    静态尾共享页因前置静态位恒为 1，pcpu_page_is_empty 恒返回 FALSE，绝不误释放。
+     */
+    uint32 pg_start   = bit_start >> PCPU_BITS_PER_PAGE_SHIFT;
+    uint32 pg_end     = bit_end_incl >> PCPU_BITS_PER_PAGE_SHIFT;
+    uint64 unmap_mask = 0ULL;
+    uint32 pg;
+
+    for (pg = pg_start; pg <= pg_end; pg++) {
+        if ((dir->populated_map & (1ULL << pg)) != 0ULL &&
+            pcpu_page_is_empty(dir->alloc_map, pg)) {
+            unmap_mask |= (1ULL << pg);
+        }
+    }
+
+    if (unmap_mask != 0ULL) {
+        dir->populated_map &= (~unmap_mask);
+        pcpu_unpopulate_pages(dir_idx, unmap_mask);
+    }
+
+    /*
+     * 7. 统一空目录懒卸载：
+     *    仅当目录全部 32768 bit 均为空闲时才将双位图页退回 Buddy；
+     *    静态尾目录因前置静态位永久置 1，free_bits 恒 < 32768，天然永不卸载 memblock 位图页。
+     */
+    if ((uint32)dir->free_bits == PCPU_BMAP_BITS) {
+        pcpu_deactivate_dir(dir_idx);
     }
 
     pcpu_arch_unlock();
@@ -814,7 +650,7 @@ void alloc_percpu_get_stats(pcpu_stats_t *out_stats) {
 }
 
 /* =========================================================================
- * 7. 平台底层适配钩子实现（对接 MOS_UEFI 现有 PMM / VMM / TLB / Printk）
+ * 6. 平台底层适配钩子实现（对接 MOS_UEFI 现有 PMM / VMM / TLB / Printk）
  * ========================================================================= */
 
 uint32 pcpu_arch_cpu_to_node(uint32 cpu_id) {
@@ -873,6 +709,10 @@ uint64 pcpu_arch_vmm_unmap_4k(uint64 vaddr) {
 }
 
 void pcpu_arch_tlb_shootdown_all(void) {
+    /*
+     * 刷新本核全量 TLB（含 Global 页）；
+     * 多核 IPI 广播就绪后，在此处补充向其他在线核广播 TLB Shootdown IPI。
+     */
     tlb_flush_all();
 }
 

@@ -2,7 +2,7 @@
 
 /*
  * 单向依赖架构层头文件：
- * 由 x64/cpu.h 统一提供基础类型（uint8/uint16/uint32/uint64/boolean）
+ * 由 x64/cpu.h 提供基础类型（uint8/uint16/uint32/uint64/boolean）
  * 以及 %gs 寻址原语（this_cpu_ptr / per_cpu_ptr 等）。
  */
 #include "../x64/cpu.h"
@@ -11,10 +11,10 @@
  * 1. 静态 Per-CPU 变量段属性修饰宏
  * ========================================================================= */
 
-/* 置顶变量（专用于将 cpu_control_block_t 锁死在每核窗口偏移 0） */
+/* 置顶变量（锁死在每核窗口偏移 0，专用于 cpu_control_block_t） */
 #define PERCPU_FIRST            __attribute__((section(".percpu_first")))
 
-/* 常规静态 Per-CPU 变量（同时兼容定义与 extern 声明） */
+/* 常规静态 Per-CPU 变量（同时支持定义与 extern 声明） */
 #define PERCPU                  __attribute__((section(".percpu")))
 
 /* 指定字节对齐的静态 Per-CPU 变量（如 64 B 缓存行对齐） */
@@ -32,7 +32,7 @@
 #define PCPU_MIN_ALLOC_SHIFT    3U
 #define PCPU_MIN_ALLOC_SIZE     (1U << PCPU_MIN_ALLOC_SHIFT)
 
-/* 单次动态分配最大尺寸与最大对齐限制：32 KB（小于 256 KB 目录跨度，保证最多跨 2 个相邻目录） */
+/* 单次动态分配最大尺寸与最大对齐限制：32 KB（严格小于 256 KB 单目录跨度） */
 #define PCPU_MAX_ALLOC_SIZE     (32U * 1024U)
 #define PCPU_MAX_ALLOC_ALIGN    (32U * 1024U)
 
@@ -43,12 +43,12 @@
 /*
  * 阶段一初始化（memblock、ACPI 拓扑与内核页表 VMM 就绪后，Buddy 启动前调用）：
  *   vaddr_base     : Per-CPU 独立虚拟区域总基址（必须 4 KB 对齐，通常传 vm_layout.percpu_vaddr_start）
- *   template_vaddr : 静态 Per-CPU 初始模板高半区只读地址（_percpu_static_load；无需拷贝可传 NULL）
- *   static_size    : 静态 Per-CPU 模板总字节数（可为 0，此时自动保留偏移 0 的 8 B 作为 NULL 防护位）
+ *   template_vaddr : 静态 Per-CPU 初始模板高半区可读地址（无需拷贝初值可传 NULL）
+ *   static_size    : 静态 Per-CPU 段总字节数（可为 0，此时自动预映射首张 4 KB 页并保留偏移 0 的 8 B 防护位）
  *   nr_cpus        : 系统最大可能逻辑核心数（nr_possible_cpus）
  * 说明：
- *   1. 全程使用纯 4 KB 页映射，为每颗核心按本地 NUMA 节点向 memblock 申请静态页并拷贝模板；
- *   2. 立即为静态尾部所在 256 KB 目录挂载双位图并标记静态占用位，与运行期动态逻辑彻底统一。
+ *   1. 全程采用纯 4 KB 页映射，为每颗核心按本地 NUMA 节点向 memblock 申请并映射静态页；
+ *   2. 立即为静态尾部所在 256 KB 目录挂载双位图并标记静态占用，与运行期动态逻辑彻底统一。
  * 返回：TRUE 成功，FALSE 参数非法或早期内存不足。
  */
 boolean alloc_percpu_early_init(uint64 vaddr_base,
@@ -62,7 +62,7 @@ void alloc_percpu_setup_cpu_gs(uint32 cpu_id);
 /* 阶段二激活（Buddy 页分配器初始化完成后调用，开放动态 alloc_percpu / free_percpu） */
 void alloc_percpu_dynamic_enable(void);
 
-/* 只读访问封装：获取 Per-CPU 虚拟池总基址与纳入管理的逻辑核数 */
+/* 只读查询接口：获取 Per-CPU 虚拟池总基址与逻辑核数 */
 uint64 alloc_percpu_get_base(void);
 uint32 alloc_percpu_get_nr_cpus(void);
 
@@ -70,16 +70,16 @@ uint32 alloc_percpu_get_nr_cpus(void);
  * 动态分配全核清零后的 Per-CPU 变量（返回相对 %gs 的非零偏移指针，失败返回 NULL）：
  *   size  : 请求字节数（1 .. PCPU_MAX_ALLOC_SIZE）
  *   align : 对齐字节数（0 表示默认 8 B；非 0 必须为 2 的幂且 <= PCPU_MAX_ALLOC_ALIGN）
- * 策略：在严格保证对齐的前提下优先向低地址靠拢（支持跨相邻 256 KB 目录边界无缝衔接）。
- * 约束：禁止在硬中断上下文调用（内部可能申请 Buddy 页并执行页表映射）。
+ * 策略：单目录 256 KB 内低地址优先分配；目录空间不足时直接激活新目录从偏移 0 分配，不跨目录拼接。
+ * 约束：禁止在硬中断上下文调用（内部需申请 Buddy 页及执行页表映射）。
  */
 void *alloc_percpu_align(uint64 size, uint64 align);
 
-/* 按类型自然对齐分配的便捷宏 */
+/* 按类型自然对齐分配的便捷宏（__alignof__ 为 GCC 内建关键字，用法同 sizeof） */
 #define alloc_percpu(type) \
     ((type *)alloc_percpu_align((uint64)sizeof(type), (uint64)__alignof__(type)))
 
-/* 释放动态 Per-CPU 变量（支持跨目录对象释放，带越界、未对齐、重复释放、内部野指针及静态区误释放拦截） */
+/* 释放动态 Per-CPU 变量（带越界、未对齐、重复释放、对象内部野指针及静态区误释放拦截） */
 void free_percpu(void *ptr);
 
 /* 运行时统计快照结构体 */
@@ -87,8 +87,8 @@ typedef struct pcpu_stats_t {
     uint32 nr_cpus;            /* 系统最大逻辑核数 */
     uint32 static_4k_pages;    /* 单核口径下静态区由 memblock 映射的 4 KB 页数 */
     uint32 active_dirs;        /* 当前持有双 4 KB 位图页的激活目录数 */
-    uint32 populated_4k_pages; /* 单核口径下动态区由 Buddy 按需挂载的 4 KB 数据页数 */
-    uint64 static_end_off;     /* 静态区结束偏移（动态区可分配的最低字节偏移） */
+    uint32 populated_4k_pages; /* 单核口径下动态区由 Buddy 按需挂载的 4 KB 页数 */
+    uint64 static_end_off;     /* 静态区结束偏移（即动态区可分配的最低字节偏移） */
     uint64 total_alloc_bytes;  /* 单核口径下当前活跃动态对象总字节数（8 B 向上对齐） */
 } pcpu_stats_t;
 

@@ -9,12 +9,12 @@
 #define PCPU_PAGE_SHIFT          12U
 #define PCPU_PAGE_SIZE           (1ULL << PCPU_PAGE_SHIFT)     /* 4 KB */
 
-/* 每个一级目录项管辖 256 KB Per-CPU 空间（含 64 张 4 KB 页） */
+/* 每个一级目录项覆盖 256 KB Per-CPU 空间（含 64 张 4 KB 页） */
 #define PCPU_BMAP_SPAN_SHIFT     18U
 #define PCPU_BMAP_SPAN_SIZE      (1U << PCPU_BMAP_SPAN_SHIFT)  /* 256 KB */
 #define PCPU_BMAP_SPAN_MASK      (PCPU_BMAP_SPAN_SIZE - 1U)
 
-/* 单目录对应 32768 个 8 B 单元：alloc_map 与 bound_map 各独占 1 张 4 KB 页（512 * 8 B） */
+/* 单目录对应 32768 个 8 B 单元：alloc_map 与 bound_map 各独占 1 张完整 4 KB (512 * 8 B) 页 */
 #define PCPU_BMAP_BITS           (PCPU_BMAP_SPAN_SIZE >> PCPU_MIN_ALLOC_SHIFT) /* 32768 bit */
 #define PCPU_BMAP_WORDS          (PCPU_BMAP_BITS >> 6)                         /* 512 个 uint64 */
 
@@ -27,22 +27,22 @@
 #define PCPU_DIR_COUNT           ((uint32)(PERCPU_WINDOW_SIZE >> PCPU_BMAP_SPAN_SHIFT)) /* 512 */
 #define PCPU_MASK_WORDS          (PCPU_DIR_COUNT >> 6)                                  /* 8 */
 
-/* 子系统生命周期状态机（替代原先分散的 early_ready / dyn_ready 双布尔值） */
+/* 子系统生命周期状态机（替代原先分散的 early_ready / dyn_ready 两个布尔变量） */
 typedef enum pcpu_state_e {
     PCPU_STATE_UNINIT = 0, /* 尚未初始化 */
-    PCPU_STATE_EARLY  = 1, /* 阶段一完成：静态区映射、静态尾双位图挂载及每核 %gs 基址就绪 */
-    PCPU_STATE_READY  = 2  /* 阶段二完成：Buddy 已上线，动态分配与回收就绪 */
+    PCPU_STATE_EARLY  = 1, /* 阶段一完成：静态区映射、静态尾双位图挂载与每核 %gs 就绪 */
+    PCPU_STATE_READY  = 2  /* 阶段二完成：Buddy 已上线，动态分配与回收全面开放 */
 } pcpu_state_e;
 
 /*
  * 一级目录项（严格 32 字节，2 项精准填满 1 条 64 B 缓存行）：
- *   alloc_map     : 独立 4 KB 页（1=已占, 0=空闲），NULL 表示该目录未激活或已被静态区 100% 占满
- *   bound_map     : 独立 4 KB 页（1=对象末位, 0=非末位）；跨目录对象仅在下一目录的真实末位置 1
- *   populated_map : 64-bit 页挂载位图，第 pg 位为 1 表示第 pg 张 4 KB 页已全核挂载物理帧
- *   free_bits     : 目录内当前空闲 8 B 单元数（0 .. 32768）
+ *   alloc_map     : 独立 4 KB 页（1=已占, 0=空闲），NULL 表示目录未激活或被静态区 100% 占满
+ *   bound_map     : 独立 4 KB 页（1=对象末位, 0=非末位），用于 free_percpu O(1) 还原对象长度
+ *   populated_map : 64-bit 页挂载掩码，第 pg 位为 1 表示第 pg 张 4 KB 页已全核挂载物理页
+ *   free_bits     : 目录内当前空闲 8 B 单元数（0 .. 32768，完整落入 uint16）
  *   first_free    : 最低空闲位下标（全满时为 32768）
- *   high_water    : 精确高水位游标，[high_water, 32768) 恒为本目录尾部最大连续空闲区
- *   contig_hint   : 惰性最大连续空闲上界（永不低估，用于零访存快速剪枝）
+ *   high_water    : 精确高水位游标，[high_water, 32768) 区间恒为空，支撑 O(1) Bump 分配
+ *   contig_hint   : 惰性最大连续空闲上界（永不低估，用于零访存剪枝跳过碎片目录）
  */
 typedef struct pcpu_dir_entry_t {
     uint64 *alloc_map;
@@ -56,25 +56,25 @@ typedef struct pcpu_dir_entry_t {
 
 /*
  * Per-CPU 分配器统一管理控制块（常驻核心 .bss，全子系统唯一全局实例 g_pcpu）：
- * 将原先分散的窗口参数、并发锁、状态标志、摘要掩码、目录表与统计计数收口至单一结构体。
+ * 精简剔除了原先的 first_dyn_dir / tail_dir / tail_static_bits 等静态尾特判变量。
  */
 typedef struct pcpu_mgr_t {
     /* 1. 核心窗口参数与并发控制（热读元数据集中在首条缓存行） */
-    uint64           vaddr_base;                   /* Per-CPU 虚拟池总基址 */
-    uint64           static_end_off;               /* 静态区结束偏移（8 B 对齐，恒 >= 8，用于拦截误释放静态区） */
+    uint64           vaddr_base;                   /* Per-CPU 虚拟内存池总基址 */
+    uint64           static_end_off;               /* 静态区结束偏移（8 B 对齐，恒 >= 8，拦截误释放静态区） */
     uint32           nr_cpus;                      /* 纳入管理的逻辑 CPU 总数 */
     uint32           lock;                         /* 子系统并发自旋锁 */
     uint8            state;                        /* 当前生命周期状态（pcpu_state_e） */
     uint8            _pad[3];
 
-    /* 2. 运行时轻量统计（单核口径，总物理内存占用需乘以 nr_cpus） */
-    uint32           stat_static_4k_pages;         /* 静态区预映射 4 KB 页数 */
-    uint32           stat_active_dirs;             /* 当前持有双位图页的激活目录数 */
-    uint32           stat_pop_4k_pages;            /* 动态阶段按需挂载的 4 KB 数据页数 */
+    /* 2. 运行时统计计数器（均按单核视角计量，总物理占用需乘以 nr_cpus） */
+    uint32           stat_static_4k_pages;         /* 早期阶段为静态模板预映射的 4 KB 页数 */
+    uint32           stat_active_dirs;             /* 当前持有双 4 KB 位图页的激活目录数 */
+    uint32           stat_pop_4k_pages;            /* 动态阶段按需提交映射的 4 KB 数据页数 */
     uint64           stat_alloc_bytes;             /* 当前活跃动态对象有效字节数（8 B 对齐） */
 
-    /* 3. 目录级摘要位图（各独占 1 条 64 B 缓存行，支持 O(1) 位扫描） */
-    uint64           avail_mask[PCPU_MASK_WORDS]   __attribute__((aligned(64))); /* 已激活且有空闲位的目录 */
+    /* 3. 目录级摘要位图（各独占 1 条 64 B 缓存行，支持字级快速检索） */
+    uint64           avail_mask[PCPU_MASK_WORDS]   __attribute__((aligned(64))); /* 已激活且有空闲槽位的目录 */
     uint64           uninit_mask[PCPU_MASK_WORDS]  __attribute__((aligned(64))); /* 未激活的纯动态候选目录 */
 
     /* 4. 一级目录数组（512 * 32 B = 16 KB） */
@@ -86,9 +86,9 @@ typedef char pcpu_chk_dir_entry_32b[(sizeof(pcpu_dir_entry_t) == 32) ? 1 : -1];
 typedef char pcpu_chk_bmap_4kb[(PCPU_BMAP_WORDS * sizeof(uint64) == 4096) ? 1 : -1];
 typedef char pcpu_chk_pages_64[(PCPU_PAGES_PER_DIR == 64) ? 1 : -1];
 typedef char pcpu_chk_dir_512[(PCPU_DIR_COUNT == 512) ? 1 : -1];
-typedef char pcpu_chk_span_ge_max[(PCPU_BMAP_SPAN_SIZE >= (PCPU_MAX_ALLOC_SIZE * 2U)) ? 1 : -1];
+typedef char pcpu_chk_span_ge_max[(PCPU_BMAP_SPAN_SIZE >= PCPU_MAX_ALLOC_SIZE) ? 1 : -1];
 
-/* 全子系统唯一的跨文件常驻全局管理实例（定义于 alloc_percpu.c 的核心 .bss） */
+/* 全子系统唯一的跨文件常驻全局管理实例（定义于 alloc_percpu.c 核心 .bss） */
 extern pcpu_mgr_t g_pcpu;
 
 /* =========================================================================
