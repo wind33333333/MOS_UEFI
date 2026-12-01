@@ -54,24 +54,19 @@ typedef struct pcpu_dir_entry_t {
     uint16  contig_hint;
 } pcpu_dir_entry_t;
 
+
 /*
  * Per-CPU 分配器统一管理控制块（常驻核心 .bss，全子系统唯一全局实例 g_pcpu）：
  */
 typedef struct pcpu_mgr_t {
-    /* 1. 核心窗口参数与并发控制（热读元数据集中在首条缓存行） */
+    /* 核心窗口参数与并发控制（热读元数据集中在首条缓存行） */
     uint64           vaddr_base;                   /* Per-CPU 虚拟内存池总基址 */
-    uint64           static_end_off;               /* 静态区结束偏移（8 B 对齐，恒 >= 8，拦截误释放静态区） */
-    uint32           nr_cpus;                      /* 纳入管理的逻辑 CPU 总数 */
     uint32           lock;                         /* 子系统并发自旋锁 */
     pcpu_state_e     state;                        /* 当前生命周期状态（pcpu_state_e） */
 
-    /* 2. 运行时统计计数器（均按单核视角计量，总物理占用需乘以 nr_cpus） */
-    uint32           stat_static_4k_pages;         /* 早期阶段为静态模板预映射的 4 KB 页数 */
-    uint32           stat_active_dirs;             /* 当前持有双 4 KB 位图页的激活目录数 */
-    uint32           stat_pop_4k_pages;            /* 动态阶段按需提交映射的 4 KB 数据页数 */
-    uint64           stat_alloc_bytes;             /* 当前活跃动态对象有效字节数（8 B 对齐） */
+    pcpu_stats_t     stats;                        /* 运行时状态 */
 
-    /* 3. 目录级摘要位图（各独占 1 条 64 B 缓存行，支持字级快速检索） */
+    /* 目录级摘要位图（各独占 1 条 64 B 缓存行，支持字级快速检索） */
     uint64           avail_mask[PCPU_MASK_WORDS]; /* 已激活且有空闲槽位的目录 */
     uint64           uninit_mask[PCPU_MASK_WORDS]; /* 未激活的纯动态候选目录 */
 

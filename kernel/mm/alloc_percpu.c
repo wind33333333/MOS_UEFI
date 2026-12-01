@@ -638,14 +638,8 @@ void alloc_percpu_get_stats(pcpu_stats_t *out_stats) {
     if (out_stats == NULL) {
         return;
     }
-
     pcpu_arch_lock();
-    out_stats->nr_cpus            = g_pcpu.nr_cpus;
-    out_stats->static_4k_pages    = g_pcpu.stat_static_4k_pages;
-    out_stats->active_dirs        = g_pcpu.stat_active_dirs;
-    out_stats->populated_4k_pages = g_pcpu.stat_pop_4k_pages;
-    out_stats->static_end_off     = g_pcpu.static_end_off;
-    out_stats->total_alloc_bytes  = g_pcpu.stat_alloc_bytes;
+    *out_stats = g_pcpu.stats;
     pcpu_arch_unlock();
 }
 

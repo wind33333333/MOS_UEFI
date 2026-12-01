@@ -17,7 +17,7 @@ static boolean pcpu_init_static_4k(const void *template_vaddr,
     uint32 cpu;
     uint32 pg;
 
-    for (cpu = 0U; cpu < g_pcpu.nr_cpus; cpu++) {
+    for (cpu = 0U; cpu < g_pcpu.stats.nr_cpus; cpu++) {
         uint32 node        = pcpu_arch_cpu_to_node(cpu);
         uint64 cpu_va_base = pcpu_cpu_off_to_va(cpu, 0ULL);
 
