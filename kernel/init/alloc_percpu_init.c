@@ -14,14 +14,12 @@ uint64 pcpu_arch_memblock_alloc_node(uint64 size, uint64 align, uint32 node_id) 
 static boolean pcpu_init_static_4k(const void *template_vaddr,
                                    uint64 static_size,
                                    uint32 static_pages) {
-    uint32 cpu;
-    uint32 pg;
 
-    for (cpu = 0U; cpu < g_pcpu.stats.nr_cpus; cpu++) {
+    for (uint32 cpu = 0U; cpu < g_pcpu.stats.nr_cpus; cpu++) {
         uint32 node        = pcpu_arch_cpu_to_node(cpu);
         uint64 cpu_va_base = pcpu_cpu_off_to_va(cpu, 0ULL);
 
-        for (pg = 0U; pg < static_pages; pg++) {
+        for (uint32 pg = 0U; pg < static_pages; pg++) {
             uint64 phys = pcpu_arch_memblock_alloc_node(PCPU_PAGE_SIZE,
                                                         PCPU_PAGE_SIZE,
                                                         node);
