@@ -36,7 +36,7 @@ typedef enum pcpu_state_e {
 
 /*
  * 一级目录项（严格 32 字节，2 项精准填满 1 条 64 B 缓存行）：
- *   alloc_map     : 独立 4 KB 页（1=已占, 0=空闲），NULL 表示目录未激活或被静态区 100% 占满
+ *   alloc_map     : 独立 4 KB 页（1=已占, 0=空闲），NULL 表示目录未激活
  *   bound_map     : 独立 4 KB 页（1=对象末位, 0=非末位），用于 free_percpu O(1) 还原对象长度
  *   populated_map : 64-bit 页挂载掩码，第 pg 位为 1 表示第 pg 张 4 KB 页已全核挂载物理页
  *   free_bits     : 目录内当前空闲 8 B 单元数（0 .. 32768，完整落入 uint16）
@@ -56,7 +56,6 @@ typedef struct pcpu_dir_entry_t {
 
 /*
  * Per-CPU 分配器统一管理控制块（常驻核心 .bss，全子系统唯一全局实例 g_pcpu）：
- * 精简剔除了原先的 first_dyn_dir / tail_dir / tail_static_bits 等静态尾特判变量。
  */
 typedef struct pcpu_mgr_t {
     /* 1. 核心窗口参数与并发控制（热读元数据集中在首条缓存行） */
@@ -64,8 +63,7 @@ typedef struct pcpu_mgr_t {
     uint64           static_end_off;               /* 静态区结束偏移（8 B 对齐，恒 >= 8，拦截误释放静态区） */
     uint32           nr_cpus;                      /* 纳入管理的逻辑 CPU 总数 */
     uint32           lock;                         /* 子系统并发自旋锁 */
-    uint8            state;                        /* 当前生命周期状态（pcpu_state_e） */
-    uint8            _pad[3];
+    pcpu_state_e     state;                        /* 当前生命周期状态（pcpu_state_e） */
 
     /* 2. 运行时统计计数器（均按单核视角计量，总物理占用需乘以 nr_cpus） */
     uint32           stat_static_4k_pages;         /* 早期阶段为静态模板预映射的 4 KB 页数 */
@@ -74,11 +72,11 @@ typedef struct pcpu_mgr_t {
     uint64           stat_alloc_bytes;             /* 当前活跃动态对象有效字节数（8 B 对齐） */
 
     /* 3. 目录级摘要位图（各独占 1 条 64 B 缓存行，支持字级快速检索） */
-    uint64           avail_mask[PCPU_MASK_WORDS]   __attribute__((aligned(64))); /* 已激活且有空闲槽位的目录 */
-    uint64           uninit_mask[PCPU_MASK_WORDS]  __attribute__((aligned(64))); /* 未激活的纯动态候选目录 */
+    uint64           avail_mask[PCPU_MASK_WORDS]; /* 已激活且有空闲槽位的目录 */
+    uint64           uninit_mask[PCPU_MASK_WORDS]; /* 未激活的纯动态候选目录 */
 
     /* 4. 一级目录数组（512 * 32 B = 16 KB） */
-    pcpu_dir_entry_t dirs[PCPU_DIR_COUNT]          __attribute__((aligned(64)));
+    pcpu_dir_entry_t dirs[PCPU_DIR_COUNT];
 } pcpu_mgr_t;
 
 /* 纯 C 编译期尺寸与几何断言 */
