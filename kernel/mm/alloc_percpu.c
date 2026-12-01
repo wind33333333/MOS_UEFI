@@ -20,12 +20,12 @@ uint64 alloc_percpu_get_base(void) {
 }
 
 uint32 alloc_percpu_get_nr_cpus(void) {
-    return g_pcpu.nr_cpus;
+    return g_pcpu.stats.nr_cpus;
 }
 
 /* 为指定逻辑 CPU 核心写入 IA32_GS_BASE（常驻 .text，兼容后续 AP 上线与热插拔） */
 void alloc_percpu_setup_cpu_gs(uint32 cpu_id) {
-    if (g_pcpu.state == (uint8)PCPU_STATE_UNINIT || cpu_id >= g_pcpu.nr_cpus) {
+    if (g_pcpu.state == (uint8)PCPU_STATE_UNINIT || cpu_id >= g_pcpu.stats.nr_cpus) {
         return;
     }
 
@@ -178,7 +178,7 @@ static boolean pcpu_activate_dir(uint32 dir_idx) {
 
     pcpu_mask_clear(g_pcpu.uninit_mask, dir_idx);
     pcpu_mask_set(g_pcpu.avail_mask, dir_idx);
-    g_pcpu.stat_active_dirs++;
+    g_pcpu.stats.active_dirs++;
     return TRUE;
 }
 
@@ -200,7 +200,7 @@ static void pcpu_deactivate_dir(uint32 dir_idx) {
 
     pcpu_mask_clear(g_pcpu.avail_mask, dir_idx);
     pcpu_mask_set(g_pcpu.uninit_mask, dir_idx);
-    g_pcpu.stat_active_dirs--;
+    g_pcpu.stats.active_dirs--;
 
     pcpu_arch_buddy_free_page(alloc_phys);
     pcpu_arch_buddy_free_page(bound_phys);
@@ -232,13 +232,13 @@ static void pcpu_rollback_pages(uint32 dir_idx, uint64 rollback_mask,
         rollback_mask &= (rollback_mask - 1ULL);
         uint64 pg_off = dir_base_off + (((uint64)pg) << PCPU_PAGE_SHIFT);
 
-        for (cpu = 0U; cpu < g_pcpu.nr_cpus; cpu++) {
+        for (cpu = 0U; cpu < g_pcpu.stats.nr_cpus; cpu++) {
             uint64 phys = pcpu_arch_vmm_unmap_4k(pcpu_cpu_off_to_va(cpu, pg_off));
             if (phys != 0ULL) {
                 pcpu_arch_buddy_free_page(phys);
             }
         }
-        g_pcpu.stat_pop_4k_pages--;
+        g_pcpu.stats.populated_4k_pages--;
     }
 }
 
@@ -265,7 +265,7 @@ static boolean pcpu_populate_range(uint32 dir_idx, uint32 pg_start, uint32 pg_en
         uint64 pg_off = dir_base_off + (((uint64)pg) << PCPU_PAGE_SHIFT);
         uint32 cpu;
 
-        for (cpu = 0U; cpu < g_pcpu.nr_cpus; cpu++) {
+        for (cpu = 0U; cpu < g_pcpu.stats.nr_cpus; cpu++) {
             uint32 node = pcpu_arch_cpu_to_node(cpu);
             uint64 phys = pcpu_arch_buddy_alloc_page_node(node);
             if (phys == 0ULL) {
@@ -282,7 +282,7 @@ static boolean pcpu_populate_range(uint32 dir_idx, uint32 pg_start, uint32 pg_en
         }
 
         newly_pop_mask |= (1ULL << pg);
-        g_pcpu.stat_pop_4k_pages++;
+        g_pcpu.stats.populated_4k_pages++;
     }
 
     dir->populated_map |= newly_pop_mask;
@@ -302,7 +302,7 @@ static void pcpu_unpopulate_pages(uint32 dir_idx, uint64 unmap_mask) {
         uint64 pg_off = dir_base_off + (((uint64)pg) << PCPU_PAGE_SHIFT);
         uint32 cpu;
 
-        for (cpu = 0U; cpu < g_pcpu.nr_cpus; cpu++) {
+        for (cpu = 0U; cpu < g_pcpu.stats.nr_cpus; cpu++) {
             uint64 phys = pcpu_arch_vmm_unmap_4k(pcpu_cpu_off_to_va(cpu, pg_off));
             if (phys != 0ULL) {
                 phys_batch[batch_cnt++] = phys;
@@ -317,7 +317,7 @@ static void pcpu_unpopulate_pages(uint32 dir_idx, uint64 unmap_mask) {
             }
         }
 
-        g_pcpu.stat_pop_4k_pages--;
+        g_pcpu.stats.populated_4k_pages--;
     }
 
     if (batch_cnt > 0U) {
@@ -402,7 +402,7 @@ static boolean pcpu_commit_in_dir(uint32 dir_idx, uint32 alloc_pos, uint32 need_
                        (((uint64)alloc_pos) << PCPU_MIN_ALLOC_SHIFT);
     uint64 obj_bytes = ((uint64)need_bits) << PCPU_MIN_ALLOC_SHIFT;
     uint32 cpu;
-    for (cpu = 0U; cpu < g_pcpu.nr_cpus; cpu++) {
+    for (cpu = 0U; cpu < g_pcpu.stats.nr_cpus; cpu++) {
         pcpu_memzero((void *)pcpu_cpu_off_to_va(cpu, obj_off), obj_bytes);
     }
 
@@ -433,7 +433,7 @@ static boolean pcpu_commit_in_dir(uint32 dir_idx, uint32 alloc_pos, uint32 need_
         }
     }
 
-    g_pcpu.stat_alloc_bytes += obj_bytes;
+    g_pcpu.stats.total_alloc_bytes += obj_bytes;
     return TRUE;
 }
 
@@ -538,8 +538,8 @@ void free_percpu(void *ptr) {
         pcpu_arch_log_warn("percpu: free invalid or unaligned ptr", off, 0ULL);
         return;
     }
-    if (off < g_pcpu.static_end_off) {
-        pcpu_arch_log_warn("percpu: attempt to free static percpu var", off, g_pcpu.static_end_off);
+    if (off < g_pcpu.stats.static_end_off) {
+        pcpu_arch_log_warn("percpu: attempt to free static percpu var", off, g_pcpu.stats.static_end_off);
         return;
     }
 
@@ -598,7 +598,7 @@ void free_percpu(void *ptr) {
                            : dir->free_bits;
     pcpu_mask_set(g_pcpu.avail_mask, dir_idx);
 
-    g_pcpu.stat_alloc_bytes -= (((uint64)bit_count) << PCPU_MIN_ALLOC_SHIFT);
+    g_pcpu.stats.total_alloc_bytes -= (((uint64)bit_count) << PCPU_MIN_ALLOC_SHIFT);
 
     /*
      * 6. 单缓存行空页检测与批量回收：

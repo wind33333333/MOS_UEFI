@@ -97,7 +97,7 @@ static boolean pcpu_init_static_tail_dir(uint32 tail_dir,
 
     /* 直接并入常规 avail_mask，运行期分配/释放完全统一，不再区分静态尾目录 */
     pcpu_mask_set(g_pcpu.avail_mask, tail_dir);
-    g_pcpu.stat_active_dirs++;
+    g_pcpu.stats.active_dirs++;
     return TRUE;
 }
 
@@ -122,7 +122,7 @@ boolean alloc_percpu_early_init(uint64 vaddr_base,
     /* 2. 清零统一控制块并写入拓扑参数 */
     pcpu_memzero(&g_pcpu, (uint64)sizeof(g_pcpu));
     g_pcpu.vaddr_base = vaddr_base;
-    g_pcpu.nr_cpus    = nr_cpus;
+    g_pcpu.stats.nr_cpus    = nr_cpus;
 
     /*
      * 3. 计算静态区结束偏移与所需 4 KB 页数：
@@ -135,8 +135,8 @@ boolean alloc_percpu_early_init(uint64 vaddr_base,
     uint64 static_aligned_4k = pcpu_align_up_u64(static_end_off, PCPU_PAGE_SIZE);
     uint32 static_pages      = (uint32)(static_aligned_4k >> PCPU_PAGE_SHIFT);
 
-    g_pcpu.static_end_off       = static_end_off;
-    g_pcpu.stat_static_4k_pages = static_pages;
+    g_pcpu.stats.static_end_off       = static_end_off;
+    g_pcpu.stats.static_4k_pages      = static_pages;
 
     /* 4. 为所有逻辑核按本地 NUMA 挂载静态区 4 KB 页并拷贝模板 */
     if (!pcpu_init_static_4k(template_vaddr, static_size, static_pages)) {
