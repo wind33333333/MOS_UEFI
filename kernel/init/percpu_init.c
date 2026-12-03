@@ -1,12 +1,7 @@
 #include "../mm/percpu.h"
 #include "memblock_init.h"
+#include "printk.h"
 
-/* =========================================================================
- * 1. 早期 memblock 按 NUMA 节点分配钩子（仅启动期使用，随 .init_text 回收）
- * ========================================================================= */
-uint64 pcpu_arch_memblock_alloc_node(uint64 size, uint64 align, uint32 node_id) {
-    return memblock_alloc_node(size, align, (uint8)node_id);
-}
 
 /* =========================================================================
  * 2. 纯 4 KB 页静态区初始化：为所有核心按本地 NUMA 挂载静态页并拷贝模板
@@ -16,16 +11,13 @@ static boolean pcpu_init_static_4k(const void *template_vaddr,
                                    uint32 static_pages) {
 
     for (uint32 cpu = 0U; cpu < g_pcpu.stats.nr_cpus; cpu++) {
-        uint32 node        = pcpu_arch_cpu_to_node(cpu);
         uint64 cpu_va_base = pcpu_cpu_off_to_va(cpu, 0ULL);
 
         for (uint32 pg = 0U; pg < static_pages; pg++) {
-            uint64 phys = pcpu_arch_memblock_alloc_node(PCPU_PAGE_SIZE,
-                                                        PCPU_PAGE_SIZE,
-                                                        node);
+            uint64 phys = memblock_alloc(PCPU_PAGE_SIZE, PCPU_PAGE_SIZE);
+
             if (phys == 0ULL) {
-                pcpu_arch_log_warn("percpu: 4KB static memblock OOM",
-                                   (uint64)cpu, (uint64)pg);
+                PR_ERROR("percpu: 4KB static memblock OOM cpu:%d pg:%d \n,",cpu, pg);
                 return FALSE;
             }
 
@@ -34,7 +26,7 @@ static boolean pcpu_init_static_4k(const void *template_vaddr,
 
             uint64 vaddr = cpu_va_base + (((uint64)pg) << PCPU_PAGE_SHIFT);
             if (!pcpu_arch_vmm_map_4k(vaddr, phys)) {
-                pcpu_arch_log_warn("percpu: 4KB static vmm map failed", vaddr, phys);
+                PR_ERROR("percpu: 4KB static vmm map failed vaddr:%#lx paddr:%#lx \n",vaddr,phys);
                 return FALSE;
             }
         }
@@ -55,16 +47,15 @@ static boolean pcpu_init_static_tail_dir(uint32 tail_dir,
                                          uint32 tail_static_bits,
                                          uint32 tail_static_pages) {
     /* 此时 BSP 尚未写入 %gs，直接取逻辑核 0 所属 NUMA 节点 */
-    uint32 bsp_node   = pcpu_arch_cpu_to_node(0U);
-    uint64 alloc_phys = pcpu_arch_memblock_alloc_node(PCPU_PAGE_SIZE, PCPU_PAGE_SIZE, bsp_node);
+    uint64 alloc_phys = memblock_alloc(PCPU_PAGE_SIZE, PCPU_PAGE_SIZE);
     if (alloc_phys == 0ULL) {
-        pcpu_arch_log_warn("percpu: static tail alloc_map memblock OOM", (uint64)tail_dir, 0ULL);
+        PR_ERROR("percpu: static tail alloc_map memblock OOM\n");
         return FALSE;
     }
 
-    uint64 bound_phys = pcpu_arch_memblock_alloc_node(PCPU_PAGE_SIZE, PCPU_PAGE_SIZE, bsp_node);
+    uint64 bound_phys = memblock_alloc(PCPU_PAGE_SIZE, PCPU_PAGE_SIZE);
     if (bound_phys == 0ULL) {
-        pcpu_arch_log_warn("percpu: static tail bound_map memblock OOM", (uint64)tail_dir, 0ULL);
+        PR_ERROR("percpu: static tail bound_map memblock OOM");
         return FALSE;
     }
 

@@ -535,11 +535,12 @@ void free_percpu(void *ptr) {
 
     /* 1. O(1) 基础合法性校验：越界、非 8 B 对齐、误释放静态区 */
     if (off >= PERCPU_WINDOW_SIZE || (off & ((uint64)PCPU_MIN_ALLOC_SIZE - 1ULL)) != 0ULL) {
-        pcpu_arch_log_warn("percpu: free invalid or unaligned ptr", off, 0ULL);
+        
+        PR_ERROR("percpu: free invalid or unaligned ptr %#lx\n", off);
         return;
     }
     if (off < g_pcpu.stats.static_end_off) {
-        pcpu_arch_log_warn("percpu: attempt to free static percpu var", off, g_pcpu.stats.static_end_off);
+        PR_ERROR("percpu: attempt to free static percpu var off:%#lx end_off:%#lx\n", off, g_pcpu.stats.static_end_off);
         return;
     }
 
@@ -550,14 +551,14 @@ void free_percpu(void *ptr) {
 
     pcpu_dir_entry_t *dir = &g_pcpu.dirs[dir_idx];
     if (dir->alloc_map == NULL) {
-        pcpu_arch_log_warn("percpu: free in unactivated dir", off, (uint64)dir_idx);
+        PR_ERROR("percpu: free in unactivated dir off:%#lx dir_idx:%#lx \n", off, dir_idx);
         pcpu_arch_unlock();
         return;
     }
 
     /* 2. 带外安全校验：拦截重复释放（Double-Free） */
     if (!bitmap_test_bit(dir->alloc_map, bit_start)) {
-        pcpu_arch_log_warn("percpu: double free detected", off, (uint64)bit_start);
+        PR_ERROR("percpu: double free detected off:%#lx bit_start:%d \n", off, bit_start);
         pcpu_arch_unlock();
         return;
     }
@@ -566,7 +567,7 @@ void free_percpu(void *ptr) {
     if (bit_start > 0U &&
         bitmap_test_bit(dir->alloc_map, bit_start - 1U) &&
         !bitmap_test_bit(dir->bound_map, bit_start - 1U)) {
-        pcpu_arch_log_warn("percpu: interior wild pointer free detected", off, (uint64)bit_start);
+        PR_ERROR("percpu: interior wild pointer free detected off:%#lx bit_start:%d\n", off, bit_start);
         pcpu_arch_unlock();
         return;
     }
@@ -574,7 +575,7 @@ void free_percpu(void *ptr) {
     /* 4. O(1) 查本目录 bound_map 定位对象末位并精确还原长度 */
     uint32 bit_end_incl = bitmap_find_next_one(dir->bound_map, PCPU_BMAP_BITS, bit_start);
     if (bit_end_incl >= PCPU_BMAP_BITS) {
-        pcpu_arch_log_warn("percpu: bound_map corrupted", off, (uint64)bit_start);
+        PR_ERROR("percpu: bound_map corrupted off:%#lx bit_start:%d \n", off, bit_start);
         pcpu_arch_unlock();
         return;
     }
@@ -718,6 +719,3 @@ void pcpu_arch_unlock(void) {
     spin_unlock(&g_pcpu.lock);
 }
 
-void pcpu_arch_log_warn(const char *msg, uint64 arg1, uint64 arg2) {
-    PR_WARN("%s (arg1=%#lx, arg2=%#lx)\n", msg, arg1, arg2);
-}
