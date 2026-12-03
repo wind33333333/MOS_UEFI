@@ -1,4 +1,4 @@
-#include "alloc_percpu_internal.h"
+#include "percpu.h"
 #include "pmm.h"
 #include "vmm.h"
 #include "tlb.h"

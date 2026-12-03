@@ -6,7 +6,7 @@
 #include "slub.h"
 #include "alternative_init.h"
 #include "pmm.h"
-#include "../mm/alloc_percpu.h"
+#include "../mm/percpu.h"
 #include "../x64/gdt_tss.h"
 #include "../sched/task.h"
 #include "../x64/cpu.h"

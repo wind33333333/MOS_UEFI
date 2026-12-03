@@ -1,4 +1,4 @@
-#include "../mm/alloc_percpu_internal.h"
+#include "../mm/percpu.h"
 #include "memblock_init.h"
 
 /* =========================================================================

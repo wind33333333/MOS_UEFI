@@ -18,14 +18,13 @@
 #include "intr_init.h"
 #include "pmm.h"
 #include "slub.h"
-#include "../mm/alloc_percpu.h"
 #include "../include/ioapic.h"
 #include "../drivers/hpet/hpet.h"
 #include "../time/time_core.h"
 #include "../sched/task.h"
 #include "../sched/sched_eevdf.h"
 #include "../time/timer.h"
-#include "../mm/alloc_percpu.h"
+#include "../mm/percpu.h"
 
 task_t *task_a;
 task_t *task_b;
@@ -112,8 +111,9 @@ void user_test_payload(void) {
 
 task_t *user_task;
 
-PERCPU_FIRST cpu_control_block_t ccb = {0};
-PERCPU uint8 xxx[248*1024];
+// PERCPU_FIRST cpu_control_block_t ccb = {0};
+// PERCPU uint8 xxx[248*1024];
+PERCPU uint8 yyy[256*1024-64];
 
 void kernel_init(void) {
     asm_mem_set(_start_bss,0x0,_end_bss-_start_bss);    //初始化bss段
@@ -135,6 +135,8 @@ void kernel_init(void) {
     page_t *p1 = alloc_pages(0);
 
     uint64* per_c = alloc_percpu(uint64);
+
+    free_percpu(per_c);
 
     uint64* per_c1 = alloc_percpu_align(32*1024,4096);
     while (1);

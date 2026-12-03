@@ -1,6 +1,5 @@
 #include "../include/pmm.h"
-
-#include "alloc_percpu.h"
+#include "percpu.h"
 #include "../x64/cpu.h"
 #include "../include/printk.h"
 #include "../init/memblock_init.h"
