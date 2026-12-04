@@ -75,5 +75,5 @@ static inline void* kzalloc_dma(uint64 size) {
 }
 
 // 极速物理/虚拟地址转换引擎 (⚠️ 仅适用于 Direct Map 线性直接映射区域)
-static inline uint64 va_to_pa(void *va) { return (uint64)va & ~vm_layout.direct_map_start; }
+static inline uint64 va_to_pa(void *va) { return (uint64)va - vm_layout.direct_map_start; }
 static inline void *pa_to_va(uint64 pa) { return (void *)(pa + vm_layout.direct_map_start); }

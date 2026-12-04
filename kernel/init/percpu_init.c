@@ -22,7 +22,7 @@ static boolean pcpu_init_static_4k(const void *template_vaddr,
             }
 
             /* 静态页仅在启动期挂载一次，清零确保未初始化静态变量与末页缝隙为 0 */
-            pcpu_memzero(pcpu_arch_phys_to_virt(phys), PCPU_PAGE_SIZE);
+            asm_mem_set(pa_to_va(phys),0,PCPU_PAGE_SIZE);
 
             uint64 vaddr = cpu_va_base + (((uint64)pg) << PCPU_PAGE_SHIFT);
             if (!pcpu_arch_vmm_map_4k(vaddr, phys)) {
@@ -33,7 +33,7 @@ static boolean pcpu_init_static_4k(const void *template_vaddr,
 
         /* 将静态模板段中的非零初值复制到当前核心窗口头部 */
         if (static_size > 0ULL && template_vaddr != NULL) {
-            pcpu_memcpy((void *)cpu_va_base, template_vaddr, static_size);
+            asm_mem_cpy((void *)cpu_va_base, template_vaddr, static_size);
         }
     }
 
@@ -59,10 +59,10 @@ static boolean pcpu_init_static_tail_dir(uint32 tail_dir,
         return FALSE;
     }
 
-    uint64 *alloc_map = (uint64 *)pcpu_arch_phys_to_virt(alloc_phys);
-    uint64 *bound_map = (uint64 *)pcpu_arch_phys_to_virt(bound_phys);
-    pcpu_memzero(alloc_map, PCPU_PAGE_SIZE);
-    pcpu_memzero(bound_map, PCPU_PAGE_SIZE);
+    uint64 *alloc_map = pa_to_va(alloc_phys);
+    uint64 *bound_map = pa_to_va(bound_phys);
+    asm_mem_set(alloc_map,0,PCPU_PAGE_SIZE);
+    asm_mem_set(bound_map,0,PCPU_PAGE_SIZE);
 
     /*
      * 永久锁定静态前置区域：
@@ -111,7 +111,7 @@ boolean alloc_percpu_early_init(uint64 vaddr_base,
     }
 
     /* 2. 清零统一控制块并写入拓扑参数 */
-    pcpu_memzero(&g_pcpu, (uint64)sizeof(g_pcpu));
+    asm_mem_set(&g_pcpu,0, (uint64)sizeof(g_pcpu));
     g_pcpu.vaddr_base = vaddr_base;
     g_pcpu.stats.nr_cpus    = nr_cpus;
 
@@ -122,8 +122,8 @@ boolean alloc_percpu_early_init(uint64 vaddr_base,
      */
     uint64 static_end_off    = (static_size == 0ULL)
                                    ? (uint64)PCPU_MIN_ALLOC_SIZE
-                                   : pcpu_align_up_u64(static_size, (uint64)PCPU_MIN_ALLOC_SIZE);
-    uint64 static_aligned_4k = pcpu_align_up_u64(static_end_off, PCPU_PAGE_SIZE);
+                                   : align_up(static_size, (uint64)PCPU_MIN_ALLOC_SIZE);
+    uint64 static_aligned_4k = align_up(static_end_off, PCPU_PAGE_SIZE);
     uint32 static_pages      = (uint32)(static_aligned_4k >> PCPU_PAGE_SHIFT);
 
     g_pcpu.stats.static_end_off       = static_end_off;

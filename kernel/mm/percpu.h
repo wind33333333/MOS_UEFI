@@ -176,17 +176,6 @@ typedef char pcpu_chk_span_ge_max[(PCPU_BMAP_SPAN_SIZE >= PCPU_MAX_ALLOC_SIZE) ?
  * 2. 跨文件共享的基础位图与内存辅助内联原语
  * ========================================================================= */
 
-static inline uint64 pcpu_align_up_u64(uint64 val, uint64 align) {
-    return (val + align - 1ULL) & (~(align - 1ULL));
-}
-
-static inline uint32 pcpu_ctz64(uint64 x) {
-    return (uint32)__builtin_ctzll(x);
-}
-
-static inline uint32 pcpu_clz64(uint64 x) {
-    return (uint32)__builtin_clzll(x);
-}
 
 static inline void pcpu_mask_set(uint64 *mask, uint32 idx) {
     mask[idx >> 6] |= (1ULL << (idx & 63U));
@@ -252,33 +241,6 @@ static inline void bitmap_clear_range(uint64 *map, uint32 start, uint32 count) {
     map[w_end] &= ~(~0ULL >> (63U - b_end));
 }
 
-static inline void pcpu_memzero(void *dst, uint64 len) {
-    uint8 *p = (uint8 *)dst;
-    while (len >= 8ULL) {
-        *(uint64 *)p = 0ULL;
-        p += 8ULL;
-        len -= 8ULL;
-    }
-    while (len > 0ULL) {
-        *p++ = 0U;
-        len--;
-    }
-}
-
-static inline void pcpu_memcpy(void *dst, const void *src, uint64 len) {
-    uint8 *d = (uint8 *)dst;
-    const uint8 *s = (const uint8 *)src;
-    while (len >= 8ULL) {
-        *(uint64 *)d = *(const uint64 *)s;
-        d += 8ULL;
-        s += 8ULL;
-        len -= 8ULL;
-    }
-    while (len > 0ULL) {
-        *d++ = *s++;
-        len--;
-    }
-}
 
 /* 全子系统唯一的跨文件常驻全局管理实例（定义于 alloc_percpu.c 核心 .bss） */
 extern pcpu_mgr_t g_pcpu;
@@ -298,11 +260,8 @@ extern uint32  pcpu_arch_cpu_to_node(uint32 cpu_id);
 extern uint64  pcpu_arch_memblock_alloc_node(uint64 size, uint64 align, uint32 node_id);
 extern uint64  pcpu_arch_buddy_alloc_page_node(uint32 node_id);
 extern void    pcpu_arch_buddy_free_page(uint64 phys_addr);
-extern void   *pcpu_arch_phys_to_virt(uint64 phys_addr);
-extern uint64  pcpu_arch_virt_to_phys(const void *virt_addr);
 extern boolean pcpu_arch_vmm_map_4k(uint64 vaddr, uint64 phys_addr);
 extern uint64  pcpu_arch_vmm_unmap_4k(uint64 vaddr);
 extern void    pcpu_arch_tlb_shootdown_all(void);
 extern void    pcpu_arch_lock(void);
 extern void    pcpu_arch_unlock(void);
-extern void    pcpu_arch_log_warn(const char *msg, uint64 arg1, uint64 arg2);

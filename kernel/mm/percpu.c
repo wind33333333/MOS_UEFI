@@ -58,7 +58,7 @@ static uint32 bitmap_find_next_zero(const uint64 *map, uint32 total_bits, uint32
         inv = ~map[w];
     }
 
-    uint32 res = (w << 6) + pcpu_ctz64(inv);
+    uint32 res = (w << 6) + asm_tzcnt(inv);
     return (res < total_bits) ? res : total_bits;
 }
 
@@ -80,7 +80,7 @@ static uint32 bitmap_find_next_one(const uint64 *map, uint32 total_bits, uint32 
         val = map[w];
     }
 
-    uint32 res = (w << 6) + pcpu_ctz64(val);
+    uint32 res = (w << 6) + asm_tzcnt(val);
     return (res < total_bits) ? res : total_bits;
 }
 
@@ -105,7 +105,7 @@ static uint32 bitmap_find_prev_one(const uint64 *map, uint32 limit_bit) {
         val = map[w];
     }
 
-    return (w << 6) + (63U - pcpu_clz64(val));
+    return (w << 6) + (63U - asm_lzcnt(val));
 }
 
 /* 在 512 位目录摘要掩码 [start, end) 内查找下一个置 1 的目录号，未找到返回 end */
@@ -126,7 +126,7 @@ static uint32 mask_find_next_one_range(const uint64 *mask, uint32 start, uint32 
         val = mask[w];
     }
 
-    uint32 res = (w << 6) + pcpu_ctz64(val);
+    uint32 res = (w << 6) + asm_tzcnt(val);
     return (res < end) ? res : end;
 }
 
@@ -163,10 +163,10 @@ static boolean pcpu_activate_dir(uint32 dir_idx) {
         return FALSE;
     }
 
-    uint64 *alloc_map = (uint64 *)pcpu_arch_phys_to_virt(alloc_phys);
-    uint64 *bound_map = (uint64 *)pcpu_arch_phys_to_virt(bound_phys);
-    pcpu_memzero(alloc_map, PCPU_PAGE_SIZE);
-    pcpu_memzero(bound_map, PCPU_PAGE_SIZE);
+    uint64 *alloc_map = pa_to_va(alloc_phys);
+    uint64 *bound_map = pa_to_va(bound_phys);
+    asm_mem_set(alloc_map,0,PCPU_PAGE_SIZE);
+    asm_mem_set(bound_map,0,PCPU_PAGE_SIZE);
 
     dir->alloc_map     = alloc_map;
     dir->bound_map     = bound_map;
@@ -188,8 +188,8 @@ static void pcpu_deactivate_dir(uint32 dir_idx) {
         return;
     }
 
-    uint64 alloc_phys = pcpu_arch_virt_to_phys(dir->alloc_map);
-    uint64 bound_phys = pcpu_arch_virt_to_phys(dir->bound_map);
+    uint64 alloc_phys = va_to_pa(dir->alloc_map);
+    uint64 bound_phys = va_to_pa(dir->bound_map);
 
     dir->alloc_map   = NULL;
     dir->bound_map   = NULL;
@@ -228,7 +228,7 @@ static void pcpu_rollback_pages(uint32 dir_idx, uint64 rollback_mask,
 
     /* 2. 回滚本次调用中先前已全核挂载成功的整页 */
     while (rollback_mask != 0ULL) {
-        uint32 pg = pcpu_ctz64(rollback_mask);
+        uint32 pg = asm_tzcnt(rollback_mask);
         rollback_mask &= (rollback_mask - 1ULL);
         uint64 pg_off = dir_base_off + (((uint64)pg) << PCPU_PAGE_SHIFT);
 
@@ -260,7 +260,7 @@ static boolean pcpu_populate_range(uint32 dir_idx, uint32 pg_start, uint32 pg_en
     uint64 newly_pop_mask = 0ULL;
 
     while (missing_mask != 0ULL) {
-        uint32 pg = pcpu_ctz64(missing_mask);
+        uint32 pg = asm_tzcnt(missing_mask);
         missing_mask &= (missing_mask - 1ULL);
         uint64 pg_off = dir_base_off + (((uint64)pg) << PCPU_PAGE_SHIFT);
         uint32 cpu;
@@ -297,7 +297,7 @@ static void pcpu_unpopulate_pages(uint32 dir_idx, uint64 unmap_mask) {
     uint32 i;
 
     while (unmap_mask != 0ULL) {
-        uint32 pg = pcpu_ctz64(unmap_mask);
+        uint32 pg = asm_tzcnt(unmap_mask);
         unmap_mask &= (unmap_mask - 1ULL);
         uint64 pg_off = dir_base_off + (((uint64)pg) << PCPU_PAGE_SHIFT);
         uint32 cpu;
@@ -403,7 +403,7 @@ static boolean pcpu_commit_in_dir(uint32 dir_idx, uint32 alloc_pos, uint32 need_
     uint64 obj_bytes = ((uint64)need_bits) << PCPU_MIN_ALLOC_SHIFT;
     uint32 cpu;
     for (cpu = 0U; cpu < g_pcpu.stats.nr_cpus; cpu++) {
-        pcpu_memzero((void *)pcpu_cpu_off_to_va(cpu, obj_off), obj_bytes);
+        asm_mem_set((void *)pcpu_cpu_off_to_va(cpu, obj_off), 0,obj_bytes);
     }
 
     /* 第三步：提交双位图（alloc_map 置满区间，bound_map 仅置对象末位） */
@@ -505,7 +505,7 @@ void *alloc_percpu_align(uint64 size, uint64 align) {
         align = (uint64)PCPU_MIN_ALLOC_SIZE;
     }
 
-    uint64 size_aligned = pcpu_align_up_u64(size, (uint64)PCPU_MIN_ALLOC_SIZE);
+    uint64 size_aligned = align_up(size, (uint64)PCPU_MIN_ALLOC_SIZE);
     if (size_aligned > (uint64)PCPU_MAX_ALLOC_SIZE) {
         return NULL;
     }
@@ -652,13 +652,6 @@ uint32 pcpu_arch_cpu_to_node(uint32 cpu_id) {
     return cpu_lid_to_numa_lid(cpu_id);
 }
 
-void *pcpu_arch_phys_to_virt(uint64 phys_addr) {
-    return (void *)(phys_addr + vm_layout.direct_map_start);
-}
-
-uint64 pcpu_arch_virt_to_phys(const void *virt_addr) {
-    return (uint64)virt_addr - vm_layout.direct_map_start;
-}
 
 uint64 pcpu_arch_buddy_alloc_page_node(uint32 node_id) {
     page_t *page = alloc_pages_node(0U, (uint8)node_id);
