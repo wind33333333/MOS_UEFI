@@ -323,4 +323,5 @@ vm_status_e vm_query(const vm_space_t *space, uint64 vaddr, uint64 *out_paddr, u
  */
 vm_status_e vm_split_huge_page(vm_space_t *space, uint64 vaddr, vm_page_lvl_e from_lvl);
 
+extern vm_space_t kernel_space;
 

@@ -25,7 +25,7 @@ static boolean pcpu_init_static_4k(const void *template_vaddr,
             asm_mem_set(pa_to_va(phys),0,PCPU_PAGE_SIZE);
 
             uint64 vaddr = cpu_va_base + (((uint64)pg) << PCPU_PAGE_SHIFT);
-            if (!pcpu_arch_vmm_map_4k(vaddr, phys)) {
+            if (vm_map_range(&kernel_space,vaddr,phys,PAGE_4K_SIZE,PAGE_KERNEL_DATA_RW | SW_FLAG_MAX_4K != VM_SUCCESS)) {
                 PR_ERROR("percpu: 4KB static vmm map failed vaddr:%#lx paddr:%#lx \n",vaddr,phys);
                 return FALSE;
             }

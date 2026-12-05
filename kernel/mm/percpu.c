@@ -1,11 +1,7 @@
 #include "percpu.h"
 #include "pmm.h"
-#include "vmm.h"
-#include "tlb.h"
 #include "printk.h"
-#include "../x64/numa_node.h"
 
-extern vm_space_t kernel_space;
 
 /* =========================================================================
  * 0. 运行期常驻全局控制块（全子系统唯一全局实例，位于核心 .bss 不被 init 丢弃）
@@ -259,7 +255,6 @@ static boolean pcpu_populate_range(uint32 dir_idx, uint32 pg_start, uint32 pg_en
         uint32 cpu;
 
         for (cpu = 0U; cpu < g_pcpu.stats.nr_cpus; cpu++) {
-            uint32 node = pcpu_arch_cpu_to_node(cpu);
             page_t *page = alloc_pages(0);
             uint64 phys = page_to_pa(page);
             if (phys == 0ULL) {
@@ -268,7 +263,7 @@ static boolean pcpu_populate_range(uint32 dir_idx, uint32 pg_start, uint32 pg_en
             }
 
             uint64 vaddr = pcpu_cpu_off_to_va(cpu, pg_off);
-            if (!pcpu_arch_vmm_map_4k(vaddr, phys)) {
+            if (vm_map_range(&kernel_space,vaddr,phys,PAGE_4K_SIZE,PAGE_KERNEL_DATA_RW | SW_FLAG_MAX_4K != VM_SUCCESS)){
                 free_pages(pa_to_page(phys));
                 pcpu_rollback_pages(dir_idx, newly_pop_mask, pg, cpu);
                 return FALSE;
@@ -488,14 +483,14 @@ void *alloc_percpu_align(uint64 size, uint64 align) {
     uint64  result_off = 0ULL;
     boolean oom        = FALSE;
 
-    pcpu_arch_lock();
+    spin_lock(&g_pcpu.lock);
 
     result_off = pcpu_try_active_dirs(need_bits, align_bits, &oom);
     if (result_off == 0ULL && !oom) {
         result_off = pcpu_try_uninit_dir(need_bits);
     }
 
-    pcpu_arch_unlock();
+    spin_unlock(&g_pcpu.lock);
     return (void *)result_off;
 }
 
@@ -520,19 +515,19 @@ void free_percpu(void *ptr) {
     uint32 dir_idx   = (uint32)(off >> PCPU_BMAP_SPAN_SHIFT);
     uint32 bit_start = (uint32)((off & (uint64)PCPU_BMAP_SPAN_MASK) >> PCPU_MIN_ALLOC_SHIFT);
 
-    pcpu_arch_lock();
+    spin_lock(&g_pcpu.lock);
 
     pcpu_dir_entry_t *dir = &g_pcpu.dirs[dir_idx];
     if (dir->alloc_map == NULL) {
         PR_ERROR("percpu: free in unactivated dir off:%#lx dir_idx:%#lx \n", off, dir_idx);
-        pcpu_arch_unlock();
+        spin_unlock(&g_pcpu.lock);
         return;
     }
 
     /* 2. 带外安全校验：拦截重复释放（Double-Free） */
     if (!bitmap_test_bit(dir->alloc_map, bit_start)) {
         PR_ERROR("percpu: double free detected off:%#lx bit_start:%d \n", off, bit_start);
-        pcpu_arch_unlock();
+        spin_unlock(&g_pcpu.lock);
         return;
     }
 
@@ -541,7 +536,7 @@ void free_percpu(void *ptr) {
         bitmap_test_bit(dir->alloc_map, bit_start - 1U) &&
         !bitmap_test_bit(dir->bound_map, bit_start - 1U)) {
         PR_ERROR("percpu: interior wild pointer free detected off:%#lx bit_start:%d\n", off, bit_start);
-        pcpu_arch_unlock();
+        spin_unlock(&g_pcpu.lock);
         return;
     }
 
@@ -549,7 +544,7 @@ void free_percpu(void *ptr) {
     uint32 bit_end_incl = bitmap_find_next_one(dir->bound_map, PCPU_BMAP_BITS, bit_start);
     if (bit_end_incl >= PCPU_BMAP_BITS) {
         PR_ERROR("percpu: bound_map corrupted off:%#lx bit_start:%d \n", off, bit_start);
-        pcpu_arch_unlock();
+        spin_unlock(&g_pcpu.lock);
         return;
     }
 
@@ -605,42 +600,15 @@ void free_percpu(void *ptr) {
         pcpu_deactivate_dir(dir_idx);
     }
 
-    pcpu_arch_unlock();
+    spin_unlock(&g_pcpu.lock);
 }
 
 void alloc_percpu_get_stats(pcpu_stats_t *out_stats) {
     if (out_stats == NULL) {
         return;
     }
-    pcpu_arch_lock();
-    *out_stats = g_pcpu.stats;
-    pcpu_arch_unlock();
-}
-
-/* =========================================================================
- * 6. 平台底层适配钩子实现（对接 MOS_UEFI 现有 PMM / VMM / TLB / Printk）
- * ========================================================================= */
-
-uint32 pcpu_arch_cpu_to_node(uint32 cpu_id) {
-    return cpu_lid_to_numa_lid(cpu_id);
-}
-
-boolean pcpu_arch_vmm_map_4k(uint64 vaddr, uint64 phys_addr) {
-    vm_status_e st = vm_map_range(
-        &kernel_space,
-        vaddr,
-        phys_addr,
-        PAGE_4K_SIZE,
-        PAGE_KERNEL_DATA_RW | SW_FLAG_MAX_4K
-    );
-    return (st == VM_SUCCESS) ? TRUE : FALSE;
-}
-
-void pcpu_arch_lock(void) {
     spin_lock(&g_pcpu.lock);
-}
-
-void pcpu_arch_unlock(void) {
+    *out_stats = g_pcpu.stats;
     spin_unlock(&g_pcpu.lock);
 }
 
