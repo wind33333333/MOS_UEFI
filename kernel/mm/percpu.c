@@ -32,17 +32,6 @@ void alloc_percpu_setup_cpu_gs(uint32 cpu_id) {
  * 1. 位图检索与计数原语（64 位字级快速跳过，杜绝未定义移位）
  * ========================================================================= */
 
-/*
- * 无分支 64 位汉明重量（SWAR 算法，不依赖硬件 POPCNT 指令）：
- * 用于 O(1) 统计位图掩码中置 1 的页数。
- */
-static inline uint32 pcpu_popcount64(uint64 x) {
-    x = x - ((x >> 1) & 0x5555555555555555ULL);
-    x = (x & 0x3333333333333333ULL) + ((x >> 2) & 0x3333333333333333ULL);
-    x = (x + (x >> 4)) & 0x0F0F0F0F0F0F0F0FULL;
-    return (uint32)((x * 0x0101010101010101ULL) >> 56);
-}
-
 /* 在 [start, total_bits) 内查找下一个值为 0 的位，未找到返回 total_bits */
 static uint32 bitmap_find_next_zero(const uint64 *map, uint32 total_bits, uint32 start) {
     if (start >= total_bits) {
@@ -523,7 +512,7 @@ static boolean pcpu_commit_in_dir(uint32 dir_idx, uint32 alloc_pos, uint32 need_
     uint64 reused_mask = g_pcpu.empty_maps[dir_idx] & range_mask;
     if (reused_mask != 0ULL) {
         g_pcpu.empty_maps[dir_idx]  &= (~reused_mask);
-        g_pcpu.stats.empty_4k_pages -= pcpu_popcount64(reused_mask);
+        g_pcpu.stats.empty_4k_pages -= asm_popcnt(reused_mask);
         if (g_pcpu.empty_maps[dir_idx] == 0ULL) {
             pcpu_mask_clear(g_pcpu.empty_dir_mask, dir_idx);
         }
@@ -743,7 +732,7 @@ void free_percpu(void *ptr) {
     if (newly_empty_mask != 0ULL) {
         g_pcpu.empty_maps[dir_idx] |= newly_empty_mask;
         pcpu_mask_set(g_pcpu.empty_dir_mask, dir_idx);
-        g_pcpu.stats.empty_4k_pages += pcpu_popcount64(newly_empty_mask);
+        g_pcpu.stats.empty_4k_pages += asm_popcnt(newly_empty_mask);
     }
 
     /*

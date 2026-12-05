@@ -138,6 +138,12 @@ static inline boolean asm_bt(uint64 var,uint64 nr) {
     return cf;
 }
 
+static inline uint64 asm_popcnt(uint64 var) {
+    uint64 res;
+    __asm__("popcntq %1, %0" : "=r"(res) : "rm"(var));
+    return res;
+}
+
 //最低位为1是多少位
 static inline uint8 asm_tzcnt(uint64 var) {
     uint64 result;
