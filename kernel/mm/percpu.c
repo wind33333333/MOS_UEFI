@@ -7,9 +7,6 @@
 
 extern vm_space_t kernel_space;
 
-/* 批量回收空页时的栈上暂存物理页帧上限（512 B 栈空间，零堆依赖，大幅减少跨核 IPI 次数） */
-#define PCPU_RECLAIM_BATCH_MAX  64U
-
 /* =========================================================================
  * 0. 运行期常驻全局控制块（全子系统唯一全局实例，位于核心 .bss 不被 init 丢弃）
  * ========================================================================= */
@@ -152,14 +149,16 @@ static boolean pcpu_activate_dir(uint32 dir_idx) {
     pcpu_dir_entry_t *dir = &g_pcpu.dirs[dir_idx];
 
     /* 申请 2 张独立 4 KB order-0 页（走本核 PCP 快路径，分别存 alloc_map / bound_map） */
-    uint64 alloc_phys = pcpu_arch_buddy_alloc_page_node(THIS_CCB->numa_node);
+    page_t *alloc_page = alloc_pages(0);
+    uint64 alloc_phys = page_to_pa(alloc_page);
     if (alloc_phys == 0ULL) {
         return FALSE;
     }
 
-    uint64 bound_phys = pcpu_arch_buddy_alloc_page_node(THIS_CCB->numa_node);
+    page_t *bound_page = alloc_pages(0);
+    uint64 bound_phys = page_to_pa(bound_page);
     if (bound_phys == 0ULL) {
-        pcpu_arch_buddy_free_page(alloc_phys);
+        free_pages(alloc_page);
         return FALSE;
     }
 
@@ -202,8 +201,8 @@ static void pcpu_deactivate_dir(uint32 dir_idx) {
     pcpu_mask_set(g_pcpu.uninit_mask, dir_idx);
     g_pcpu.stats.active_dirs--;
 
-    pcpu_arch_buddy_free_page(alloc_phys);
-    pcpu_arch_buddy_free_page(bound_phys);
+    free_pages(pa_to_page(alloc_phys));
+    free_pages(pa_to_page(bound_phys));
 }
 
 /* =========================================================================
@@ -219,10 +218,7 @@ static void pcpu_rollback_pages(uint32 dir_idx, uint64 rollback_mask,
     if (partial_cpu_end > 0U) {
         uint64 pg_off = dir_base_off + (((uint64)partial_pg) << PCPU_PAGE_SHIFT);
         for (cpu = 0U; cpu < partial_cpu_end; cpu++) {
-            uint64 phys = pcpu_arch_vmm_unmap_4k(pcpu_cpu_off_to_va(cpu, pg_off));
-            if (phys != 0ULL) {
-                pcpu_arch_buddy_free_page(phys);
-            }
+            vm_unmap_range(&kernel_space, pcpu_cpu_off_to_va(cpu, pg_off), PAGE_4K_SIZE, UNMAP_FLAG_FREE_PHYS);
         }
     }
 
@@ -233,10 +229,7 @@ static void pcpu_rollback_pages(uint32 dir_idx, uint64 rollback_mask,
         uint64 pg_off = dir_base_off + (((uint64)pg) << PCPU_PAGE_SHIFT);
 
         for (cpu = 0U; cpu < g_pcpu.stats.nr_cpus; cpu++) {
-            uint64 phys = pcpu_arch_vmm_unmap_4k(pcpu_cpu_off_to_va(cpu, pg_off));
-            if (phys != 0ULL) {
-                pcpu_arch_buddy_free_page(phys);
-            }
+            vm_unmap_range(&kernel_space, pcpu_cpu_off_to_va(cpu, pg_off), PAGE_4K_SIZE, UNMAP_FLAG_FREE_PHYS);
         }
         g_pcpu.stats.populated_4k_pages--;
     }
@@ -267,7 +260,8 @@ static boolean pcpu_populate_range(uint32 dir_idx, uint32 pg_start, uint32 pg_en
 
         for (cpu = 0U; cpu < g_pcpu.stats.nr_cpus; cpu++) {
             uint32 node = pcpu_arch_cpu_to_node(cpu);
-            uint64 phys = pcpu_arch_buddy_alloc_page_node(node);
+            page_t *page = alloc_pages(0);
+            uint64 phys = page_to_pa(page);
             if (phys == 0ULL) {
                 pcpu_rollback_pages(dir_idx, newly_pop_mask, pg, cpu);
                 return FALSE;
@@ -275,7 +269,7 @@ static boolean pcpu_populate_range(uint32 dir_idx, uint32 pg_start, uint32 pg_en
 
             uint64 vaddr = pcpu_cpu_off_to_va(cpu, pg_off);
             if (!pcpu_arch_vmm_map_4k(vaddr, phys)) {
-                pcpu_arch_buddy_free_page(phys);
+                free_pages(pa_to_page(phys));
                 pcpu_rollback_pages(dir_idx, newly_pop_mask, pg, cpu);
                 return FALSE;
             }
@@ -292,10 +286,6 @@ static boolean pcpu_populate_range(uint32 dir_idx, uint32 pg_start, uint32 pg_en
 /* 批量解除空页映射 -> 全核 TLB Shootdown -> 批量归还 Buddy（严守硬件一致性时序） */
 static void pcpu_unpopulate_pages(uint32 dir_idx, uint64 unmap_mask) {
     uint64 dir_base_off = ((uint64)dir_idx) << PCPU_BMAP_SPAN_SHIFT;
-    uint64 phys_batch[PCPU_RECLAIM_BATCH_MAX];
-    uint32 batch_cnt = 0U;
-    uint32 i;
-
     while (unmap_mask != 0ULL) {
         uint32 pg = asm_tzcnt(unmap_mask);
         unmap_mask &= (unmap_mask - 1ULL);
@@ -303,29 +293,12 @@ static void pcpu_unpopulate_pages(uint32 dir_idx, uint64 unmap_mask) {
         uint32 cpu;
 
         for (cpu = 0U; cpu < g_pcpu.stats.nr_cpus; cpu++) {
-            uint64 phys = pcpu_arch_vmm_unmap_4k(pcpu_cpu_off_to_va(cpu, pg_off));
-            if (phys != 0ULL) {
-                phys_batch[batch_cnt++] = phys;
-
-                if (batch_cnt == PCPU_RECLAIM_BATCH_MAX) {
-                    pcpu_arch_tlb_shootdown_all();
-                    for (i = 0U; i < batch_cnt; i++) {
-                        pcpu_arch_buddy_free_page(phys_batch[i]);
-                    }
-                    batch_cnt = 0U;
-                }
-            }
+            vm_unmap_range(&kernel_space, pcpu_cpu_off_to_va(cpu, pg_off), PAGE_4K_SIZE, UNMAP_FLAG_FREE_PHYS);
         }
 
         g_pcpu.stats.populated_4k_pages--;
     }
 
-    if (batch_cnt > 0U) {
-        pcpu_arch_tlb_shootdown_all();
-        for (i = 0U; i < batch_cnt; i++) {
-            pcpu_arch_buddy_free_page(phys_batch[i]);
-        }
-    }
 }
 
 /* =========================================================================
@@ -652,22 +625,6 @@ uint32 pcpu_arch_cpu_to_node(uint32 cpu_id) {
     return cpu_lid_to_numa_lid(cpu_id);
 }
 
-
-uint64 pcpu_arch_buddy_alloc_page_node(uint32 node_id) {
-    page_t *page = alloc_pages_node(0U, (uint8)node_id);
-    if (page == NULL) {
-        return 0ULL;
-    }
-    return page_to_pa(page);
-}
-
-void pcpu_arch_buddy_free_page(uint64 phys_addr) {
-    if (phys_addr == 0ULL) {
-        return;
-    }
-    free_pages(pa_to_page(phys_addr));
-}
-
 boolean pcpu_arch_vmm_map_4k(uint64 vaddr, uint64 phys_addr) {
     vm_status_e st = vm_map_range(
         &kernel_space,
@@ -677,31 +634,6 @@ boolean pcpu_arch_vmm_map_4k(uint64 vaddr, uint64 phys_addr) {
         PAGE_KERNEL_DATA_RW | SW_FLAG_MAX_4K
     );
     return (st == VM_SUCCESS) ? TRUE : FALSE;
-}
-
-uint64 pcpu_arch_vmm_unmap_4k(uint64 vaddr) {
-    uint64 phys       = 0ULL;
-    vm_page_lvl_e lvl = PAGE_LVL_4K;
-
-    if (vm_query(&kernel_space, vaddr, &phys, NULL, &lvl) != VM_SUCCESS) {
-        return 0ULL;
-    }
-    if (lvl != PAGE_LVL_4K) {
-        return 0ULL;
-    }
-
-    if (vm_unmap_range(&kernel_space, vaddr, PAGE_4K_SIZE, UNMAP_FLAG_NONE) != VM_SUCCESS) {
-        return 0ULL;
-    }
-    return phys & PAGE_4K_MASK;
-}
-
-void pcpu_arch_tlb_shootdown_all(void) {
-    /*
-     * 刷新本核全量 TLB（含 Global 页）；
-     * 多核 IPI 广播就绪后，在此处补充向其他在线核广播 TLB Shootdown IPI。
-     */
-    tlb_flush_all();
 }
 
 void pcpu_arch_lock(void) {
