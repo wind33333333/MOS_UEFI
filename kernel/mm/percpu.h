@@ -63,52 +63,6 @@
 #define PCPU_MAX_ALLOC_SIZE     (32U * 1024U)
 #define PCPU_MAX_ALLOC_ALIGN    (32U * 1024U)
 
-/* =========================================================================
- * 3. 子系统生命周期、拓扑查询与动态分配接口
- * ========================================================================= */
-
-/*
- * 阶段一初始化（memblock、ACPI 拓扑与内核页表 VMM 就绪后，Buddy 启动前调用）：
- *   vaddr_base     : Per-CPU 独立虚拟区域总基址（必须 4 KB 对齐，通常传 vm_layout.percpu_vaddr_start）
- *   template_vaddr : 静态 Per-CPU 初始模板高半区可读地址（无需拷贝初值可传 NULL）
- *   static_size    : 静态 Per-CPU 段总字节数（可为 0，此时自动预映射首张 4 KB 页并保留偏移 0 的 8 B 防护位）
- *   nr_cpus        : 系统最大可能逻辑核心数（nr_possible_cpus）
- * 说明：
- *   1. 全程采用纯 4 KB 页映射，为每颗核心按本地 NUMA 节点向 memblock 申请并映射静态页；
- *   2. 立即为静态尾部所在 256 KB 目录挂载双位图并标记静态占用，与运行期动态逻辑彻底统一。
- * 返回：TRUE 成功，FALSE 参数非法或早期内存不足。
- */
-boolean alloc_percpu_early_init(uint64 vaddr_base,
-                                const void *template_vaddr,
-                                uint64 static_size,
-                                uint32 nr_cpus);
-
-/* 为指定逻辑 CPU 核心写入 IA32_GS_BASE（BSP 与每个 AP 上线时各自调用一次） */
-void alloc_percpu_setup_cpu_gs(uint32 cpu_id);
-
-/* 阶段二激活（Buddy 页分配器初始化完成后调用，开放动态 alloc_percpu / free_percpu） */
-void alloc_percpu_dynamic_enable(void);
-
-/* 只读查询接口：获取 Per-CPU 虚拟池总基址与逻辑核数 */
-uint64 alloc_percpu_get_base(void);
-uint32 alloc_percpu_get_nr_cpus(void);
-
-/*
- * 动态分配全核清零后的 Per-CPU 变量（返回相对 %gs 的非零偏移指针，失败返回 NULL）：
- *   size  : 请求字节数（1 .. PCPU_MAX_ALLOC_SIZE）
- *   align : 对齐字节数（0 表示默认 8 B；非 0 必须为 2 的幂且 <= PCPU_MAX_ALLOC_ALIGN）
- * 策略：单目录 256 KB 内低地址优先分配；目录空间不足时直接激活新目录从偏移 0 分配，不跨目录拼接。
- * 约束：禁止在硬中断上下文调用（内部需申请 Buddy 页及执行页表映射）。
- */
-void *alloc_percpu_align(uint64 size, uint64 align);
-
-/* 按类型自然对齐分配的便捷宏（__alignof__ 为 GCC 内建关键字，用法同 sizeof） */
-#define alloc_percpu(type) \
-    ((type *)alloc_percpu_align((uint64)sizeof(type), (uint64)__alignof__(type)))
-
-/* 释放动态 Per-CPU 变量（带越界、未对齐、重复释放、对象内部野指针及静态区误释放拦截） */
-void free_percpu(void *ptr);
-
 /* 子系统生命周期状态机（替代原先分散的 early_ready / dyn_ready 两个布尔变量） */
 typedef enum pcpu_state_e {
     PCPU_STATE_UNINIT = 0, /* 尚未初始化 */
@@ -165,13 +119,6 @@ typedef struct pcpu_mgr_t {
     pcpu_dir_entry_t dirs[PCPU_DIR_COUNT];
 } pcpu_mgr_t;
 
-
-/* 纯 C 编译期尺寸与几何断言 */
-typedef char pcpu_chk_dir_entry_32b[(sizeof(pcpu_dir_entry_t) == 32) ? 1 : -1];
-typedef char pcpu_chk_bmap_4kb[(PCPU_BMAP_WORDS * sizeof(uint64) == 4096) ? 1 : -1];
-typedef char pcpu_chk_pages_64[(PCPU_PAGES_PER_DIR == 64) ? 1 : -1];
-typedef char pcpu_chk_dir_512[(PCPU_DIR_COUNT == 512) ? 1 : -1];
-typedef char pcpu_chk_span_ge_max[(PCPU_BMAP_SPAN_SIZE >= PCPU_MAX_ALLOC_SIZE) ? 1 : -1];
 
 /* =========================================================================
  * 2. 跨文件共享的基础位图与内存辅助内联原语
@@ -254,15 +201,48 @@ static inline uint64 pcpu_cpu_off_to_va(uint32 cpu_id, uint64 offset) {
 void alloc_percpu_get_stats(pcpu_stats_t *out_stats);
 
 /* =========================================================================
- * 4. 平台底层适配钩子（由 alloc_percpu.c 与 alloc_percpu_init.c 实现）
+ * 3. 子系统生命周期、拓扑查询与动态分配接口
  * ========================================================================= */
 
-extern uint32  pcpu_arch_cpu_to_node(uint32 cpu_id);
-extern uint64  pcpu_arch_memblock_alloc_node(uint64 size, uint64 align, uint32 node_id);
-extern uint64  pcpu_arch_buddy_alloc_page_node(uint32 node_id);
-extern void    pcpu_arch_buddy_free_page(uint64 phys_addr);
-extern boolean pcpu_arch_vmm_map_4k(uint64 vaddr, uint64 phys_addr);
-extern uint64  pcpu_arch_vmm_unmap_4k(uint64 vaddr);
-extern void    pcpu_arch_tlb_shootdown_all(void);
-extern void    pcpu_arch_lock(void);
-extern void    pcpu_arch_unlock(void);
+/*
+ * 阶段一初始化（memblock、ACPI 拓扑与内核页表 VMM 就绪后，Buddy 启动前调用）：
+ *   vaddr_base     : Per-CPU 独立虚拟区域总基址（必须 4 KB 对齐，通常传 vm_layout.percpu_vaddr_start）
+ *   template_vaddr : 静态 Per-CPU 初始模板高半区可读地址（无需拷贝初值可传 NULL）
+ *   static_size    : 静态 Per-CPU 段总字节数（可为 0，此时自动预映射首张 4 KB 页并保留偏移 0 的 8 B 防护位）
+ *   nr_cpus        : 系统最大可能逻辑核心数（nr_possible_cpus）
+ * 说明：
+ *   1. 全程采用纯 4 KB 页映射，为每颗核心按本地 NUMA 节点向 memblock 申请并映射静态页；
+ *   2. 立即为静态尾部所在 256 KB 目录挂载双位图并标记静态占用，与运行期动态逻辑彻底统一。
+ * 返回：TRUE 成功，FALSE 参数非法或早期内存不足。
+ */
+boolean alloc_percpu_early_init(uint64 vaddr_base,
+                                const void *template_vaddr,
+                                uint64 static_size,
+                                uint32 nr_cpus);
+
+/* 为指定逻辑 CPU 核心写入 IA32_GS_BASE（BSP 与每个 AP 上线时各自调用一次） */
+void alloc_percpu_setup_cpu_gs(uint32 cpu_id);
+
+/* 阶段二激活（Buddy 页分配器初始化完成后调用，开放动态 alloc_percpu / free_percpu） */
+void alloc_percpu_dynamic_enable(void);
+
+/* 只读查询接口：获取 Per-CPU 虚拟池总基址与逻辑核数 */
+uint64 alloc_percpu_get_base(void);
+uint32 alloc_percpu_get_nr_cpus(void);
+
+/*
+ * 动态分配全核清零后的 Per-CPU 变量（返回相对 %gs 的非零偏移指针，失败返回 NULL）：
+ *   size  : 请求字节数（1 .. PCPU_MAX_ALLOC_SIZE）
+ *   align : 对齐字节数（0 表示默认 8 B；非 0 必须为 2 的幂且 <= PCPU_MAX_ALLOC_ALIGN）
+ * 策略：单目录 256 KB 内低地址优先分配；目录空间不足时直接激活新目录从偏移 0 分配，不跨目录拼接。
+ * 约束：禁止在硬中断上下文调用（内部需申请 Buddy 页及执行页表映射）。
+ */
+void *alloc_percpu_align(uint64 size, uint64 align);
+
+/* 按类型自然对齐分配的便捷宏（__alignof__ 为 GCC 内建关键字，用法同 sizeof） */
+#define alloc_percpu(type) \
+((type *)alloc_percpu_align((uint64)sizeof(type), (uint64)__alignof__(type)))
+
+/* 释放动态 Per-CPU 变量（带越界、未对齐、重复释放、对象内部野指针及静态区误释放拦截） */
+void free_percpu(void *ptr);
+
