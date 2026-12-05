@@ -138,7 +138,12 @@ void kernel_init(void) {
 
     free_percpu(per_c);
 
-    uint64* per_c1 = alloc_percpu_align(32*1024,4096);
+    uint64* per_c1 = alloc_percpu_align(8*4096,4096);
+    uint64* per_c2 = alloc_percpu_align(8*4096,4096);
+    uint64* per_c3 = alloc_percpu_align(8*4096,4096);
+    free_percpu(per_c1);
+    free_percpu(per_c2);
+    free_percpu(per_c3);
     while (1);
 
     slub_init();                                                //初始化slub内存分配器
