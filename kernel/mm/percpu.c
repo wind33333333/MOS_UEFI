@@ -119,7 +119,6 @@ boolean pcpu_activate_dir(uint32 dir_idx) {
     dir->high_water    = 0U;
     dir->contig_hint   = (uint16)PCPU_BMAP_BITS;
 
-    pcpu_mask_clear(g_pcpu.uninit_mask, dir_idx);
     pcpu_mask_clear(g_pcpu.empty_dir_mask, dir_idx);
     pcpu_mask_set(g_pcpu.avail_mask, dir_idx);
     return TRUE;
@@ -144,7 +143,6 @@ static void pcpu_deactivate_dir(uint32 dir_idx) {
 
     pcpu_mask_clear(g_pcpu.avail_mask, dir_idx);
     pcpu_mask_clear(g_pcpu.empty_dir_mask, dir_idx);
-    pcpu_mask_set(g_pcpu.uninit_mask, dir_idx);
 
     pmm_free(bmap_phys, 1);
 }
@@ -458,7 +456,15 @@ static uint64 pcpu_try_active_dirs(uint32 need_bits, uint32 align_bits, boolean 
 }
 
 static uint64 pcpu_try_uninit_dir(uint32 need_bits) {
-    uint32 dir_idx = bitmap_find_next_one(g_pcpu.uninit_mask, PCPU_DIR_COUNT, 0U);
+    uint32 start_dir = g_pcpu.static_end_off >> PCPU_BMAP_SPAN_SHIFT;
+    uint32 dir_idx   = PCPU_DIR_COUNT;
+
+    for (uint32 d = start_dir; d < PCPU_DIR_COUNT; d++) {
+        if (g_pcpu.dirs[d].bmap == NULL) {
+            dir_idx = d;
+            break;
+        }
+    }
     if (dir_idx >= PCPU_DIR_COUNT) return 0ULL;
 
     if (!pcpu_activate_dir(dir_idx)) return 0ULL;

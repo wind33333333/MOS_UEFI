@@ -81,11 +81,6 @@ boolean percpu_static_init(void) {
         }
     }
 
-    /* 7. 将剩余纯动态目录标记为待懒激活 */
-    for (d = first_uninit_dir; d < PCPU_DIR_COUNT; d++) {
-        pcpu_mask_set(g_pcpu.uninit_mask, d);
-    }
-
     /* 8. 配置 BSP（CPU 0）的 %gs 基址与偏移 0 自引用指针 */
     asm_wrmsr(GS_BASE_MSR, vaddr_base);
     THIS_CCB->self = (void *)vaddr_base;
