@@ -170,6 +170,14 @@ void kernel_init(void) {
     uint64* per_c30 = alloc_percpu_align(4096,0);
     uint64* per_c31 = alloc_percpu_align(4096,0);
     uint64* per_c32 = alloc_percpu_align(4096,0);
+    uint64* per_c33 = alloc_percpu_align(32*1024,0);
+    uint64* per_c34 = alloc_percpu_align(32*1024,0);
+    uint64* per_c35 = alloc_percpu_align(32*1024,0);
+    uint64* per_c36 = alloc_percpu_align(32*1024,0);
+    uint64* per_c37 = alloc_percpu_align(4096,0);
+    uint64* per_c38 = alloc_percpu_align(4096,0);
+    uint64* per_c39 = alloc_percpu_align(4096,0);
+    uint64* per_c40 = alloc_percpu_align(4096,0);
 
 
     free_percpu(per_c1);
@@ -204,6 +212,14 @@ void kernel_init(void) {
     free_percpu(per_c30);
     free_percpu(per_c31);
     //free_percpu(per_c32);
+    // free_percpu(per_c33);
+    // free_percpu(per_c34);
+    // free_percpu(per_c35);
+    // free_percpu(per_c36);
+    free_percpu(per_c37);
+    free_percpu(per_c38);
+    free_percpu(per_c39);
+    free_percpu(per_c40);
 
     while (1);
 
