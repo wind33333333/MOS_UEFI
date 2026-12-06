@@ -2,12 +2,12 @@
 #include "printk.h"
 
 /*
- * 阶段一初始化（依托 PMM 统一静态分支门面，直接复用 pcpu_populate_range 与 pcpu_activate_dir）：
+ * 阶段一初始化（依托 PMM 统一静态分支，直接复用 pcpu_populate_range 与 pcpu_activate_dir）：
  *   1. 全程不直接接触 memblock，页表映射与 NUMA 分配完全复用运行期引擎；
  *   2. 绕开 alloc_percpu_align 的 32 KB 上限与偏移 0 冲突，直接从偏移 0 挂载静态区；
  *   3. 静态尾目录激活后永久锁定前置静态位，随后与纯动态目录完全统一管理。
  */
-boolean alloc_percpu_early_init(uint64 vaddr_base,
+boolean percpu_early_init(uint64 vaddr_base,
                                 const void *template_vaddr,
                                 uint64 static_size,
                                 uint32 nr_cpus) {
