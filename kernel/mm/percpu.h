@@ -202,10 +202,7 @@ boolean pcpu_populate_range(uint32 dir_idx, uint32 pg_start, uint32 pg_end, bool
 
 boolean percpu_static_init(void);
 void    alloc_percpu_setup_cpu_gs(uint32 cpu_id);
-
 void   *alloc_percpu_align(uint64 size, uint64 align);
-#define alloc_percpu(type) \
-    ((type *)alloc_percpu_align((uint64)sizeof(type), (uint64)__alignof__(type)))
-
+#define alloc_percpu(type) ((type *)alloc_percpu_align((uint64)sizeof(type), (uint64)__alignof__(type)))
 void    free_percpu(void *ptr);
 uint32  alloc_percpu_reclaim(uint32 target_empty_pages);
