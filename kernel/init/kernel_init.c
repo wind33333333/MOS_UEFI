@@ -138,12 +138,73 @@ void kernel_init(void) {
 
     free_percpu(per_c);
 
-    uint64* per_c1 = alloc_percpu_align(8*4096,4096);
-    uint64* per_c2 = alloc_percpu_align(8*4096,4096);
-    uint64* per_c3 = alloc_percpu_align(8*4096,4096);
+    uint64* per_c1 = alloc_percpu_align(4096,0);
+    uint64* per_c2 = alloc_percpu_align(4096,0);
+    uint64* per_c3 = alloc_percpu_align(4096,0);
+    uint64* per_c4 = alloc_percpu_align(4096,0);
+    uint64* per_c5 = alloc_percpu_align(4096,0);
+    uint64* per_c6 = alloc_percpu_align(4096,0);
+    uint64* per_c7 = alloc_percpu_align(4096,0);
+    uint64* per_c8 = alloc_percpu_align(4096,0);
+    uint64* per_c9 = alloc_percpu_align(4096,0);
+    uint64* per_c10 = alloc_percpu_align(4096,0);
+    uint64* per_c11 = alloc_percpu_align(4096,0);
+    uint64* per_c12 = alloc_percpu_align(4096,0);
+    uint64* per_c13 = alloc_percpu_align(4096,0);
+    uint64* per_c14 = alloc_percpu_align(4096,0);
+    uint64* per_c15 = alloc_percpu_align(4096,0);
+    uint64* per_c16 = alloc_percpu_align(4096,0);
+    uint64* per_c17 = alloc_percpu_align(4096,0);
+    uint64* per_c18 = alloc_percpu_align(4096,0);
+    uint64* per_c19 = alloc_percpu_align(4096,0);
+    uint64* per_c20 = alloc_percpu_align(4096,0);
+    uint64* per_c21 = alloc_percpu_align(4096,0);
+    uint64* per_c22 = alloc_percpu_align(4096,0);
+    uint64* per_c23 = alloc_percpu_align(4096,0);
+    uint64* per_c24 = alloc_percpu_align(4096,0);
+    uint64* per_c25 = alloc_percpu_align(4096,0);
+    uint64* per_c26 = alloc_percpu_align(4096,0);
+    uint64* per_c27 = alloc_percpu_align(4096,0);
+    uint64* per_c28 = alloc_percpu_align(4096,0);
+    uint64* per_c29 = alloc_percpu_align(4096,0);
+    uint64* per_c30 = alloc_percpu_align(4096,0);
+    uint64* per_c31 = alloc_percpu_align(4096,0);
+    uint64* per_c32 = alloc_percpu_align(4096,0);
+
+
     free_percpu(per_c1);
-    free_percpu(per_c2);
+    //free_percpu(per_c2);
     free_percpu(per_c3);
+    //free_percpu(per_c4);
+    //free_percpu(per_c5);
+    free_percpu(per_c6);
+    free_percpu(per_c7);
+    free_percpu(per_c8);
+    free_percpu(per_c9);
+    free_percpu(per_c10);
+    free_percpu(per_c11);
+    free_percpu(per_c12);
+    free_percpu(per_c13);
+    free_percpu(per_c14);
+    free_percpu(per_c15);
+    free_percpu(per_c16);
+    free_percpu(per_c17);
+    free_percpu(per_c18);
+    free_percpu(per_c19);
+    free_percpu(per_c20);
+    free_percpu(per_c21);
+    free_percpu(per_c22);
+    free_percpu(per_c23);
+    free_percpu(per_c24);
+    free_percpu(per_c25);
+    free_percpu(per_c26);
+    free_percpu(per_c27);
+    free_percpu(per_c28);
+    free_percpu(per_c29);
+    free_percpu(per_c30);
+    free_percpu(per_c31);
+    //free_percpu(per_c32);
+
     while (1);
 
     slub_init();                                                //初始化slub内存分配器
