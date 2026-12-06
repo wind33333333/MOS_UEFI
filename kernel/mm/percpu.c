@@ -184,13 +184,17 @@ static void pcpu_unpopulate_pages(uint32 dir_idx, uint64 unmap_mask) {
     uint64 dir_base_off = ((uint64)dir_idx) << PCPU_BMAP_SPAN_SHIFT;
 
     while (unmap_mask != 0ULL) {
-        uint32 pg = asm_tzcnt(unmap_mask);
-        unmap_mask &= (unmap_mask - 1ULL);
-        uint64 pg_off = dir_base_off + (((uint64)pg) << PCPU_PAGE_SHIFT);
+        uint32 pg_start = asm_tzcnt(unmap_mask);
+        uint64 shifted  = unmap_mask >> pg_start;
+        uint32 run_len  = (shifted == ~0ULL) ? (64U - pg_start) : asm_tzcnt(~shifted);
+        uint64 run_mask = (run_len >= 64U) ? (~0ULL) : (((1ULL << run_len) - 1ULL) << pg_start);
+        unmap_mask &= (~run_mask);
 
+        uint64 pg_off = dir_base_off + (((uint64)pg_start) << PCPU_PAGE_SHIFT);
+        uint64 bytes  = ((uint64)run_len) << PCPU_PAGE_SHIFT;
         for (uint32 cpu = 0U; cpu < cpu_topo.nr_possible_cpus; cpu++) {
             vm_unmap_range(&kernel_space, pcpu_cpu_off_to_va(cpu, pg_off),
-                           PAGE_4K_SIZE, UNMAP_FLAG_FREE_PHYS);
+                           bytes, UNMAP_FLAG_FREE_PHYS);
         }
     }
 }
