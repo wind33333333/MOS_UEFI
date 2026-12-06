@@ -2,19 +2,20 @@
 #include "printk.h"
 
 /*
- * 阶段一初始化（依托 PMM 统一静态分支，直接复用 pcpu_populate_range 与 pcpu_activate_dir）：
+ * 静态区初始化（依托 PMM 统一静态分支门面，直接复用 pcpu_populate_range 与 pcpu_activate_dir）：
  *   1. 全程不直接接触 memblock，页表映射与 NUMA 分配完全复用运行期引擎；
  *   2. 绕开 alloc_percpu_align 的 32 KB 上限与偏移 0 冲突，直接从偏移 0 挂载静态区；
  *   3. 静态尾目录激活后永久锁定前置静态位，随后与纯动态目录完全统一管理。
  */
-boolean percpu_static_init() {
-    uint64 vaddr_base =  vm_layout.percpu_vaddr_start;
-    void *template_vaddr = (void*)_init_percpu_static_va;
-    uint64 static_size = _end_percpu_static - _start_percpu_static;
-    uint32 nr_cpus = cpu_topo.nr_possible_cpus;
+boolean percpu_static_init(void) {
+    uint64 vaddr_base     = vm_layout.percpu_vaddr_start;
+    void  *template_vaddr = (void *)_init_percpu_static_va;
+    /* 强制按字节地址差值计算，免疫链接脚本符号声明类型差异 */
+    uint64 static_size    = (uint64)_end_percpu_static - (uint64)_start_percpu_static;
+    uint32 nr_cpus        = cpu_topo.nr_possible_cpus;
     uint32 d;
 
-    /* 1. 入参校验 */
+    /* 1. 基础合法性校验 */
     if (vaddr_base == 0ULL || (vaddr_base & (PCPU_PAGE_SIZE - 1ULL)) != 0ULL) {
         return FALSE;
     }
@@ -22,10 +23,8 @@ boolean percpu_static_init() {
         return FALSE;
     }
 
-    /* 2. 清零统一控制块并写入拓扑参数 */
+    /* 2. 清零全局管理控制块 */
     asm_mem_set(&g_pcpu, 0, (uint64)sizeof(g_pcpu));
-    g_pcpu.vaddr_base    = vaddr_base;
-    g_pcpu.stats.nr_cpus = nr_cpus;
 
     /* 3. 计算静态区结束偏移与所需 4 KB 页数（static_size == 0 时保留偏移 0 的 8 B 防护位） */
     uint64 static_end_off    = (static_size == 0ULL)
@@ -34,14 +33,13 @@ boolean percpu_static_init() {
     uint64 static_aligned_4k = align_up(static_end_off, PCPU_PAGE_SIZE);
     uint32 static_pages      = (uint32)(static_aligned_4k >> PCPU_PAGE_SHIFT);
 
-    g_pcpu.stats.static_end_off  = static_end_off;
-    g_pcpu.stats.static_4k_pages = static_pages;
+    g_pcpu.static_end_off = (uint32)static_end_off;
 
     uint32 tail_dir  = (uint32)(static_end_off >> PCPU_BMAP_SPAN_SHIFT);
     uint32 tail_bits = (uint32)((static_end_off & (uint64)PCPU_BMAP_SPAN_MASK)
                                 >> PCPU_MIN_ALLOC_SHIFT);
 
-    /* 4. 按 256 KB 目录批量挂载被静态区 100% 占满的前置目录 [0, tail_dir)（无需挂载位图） */
+    /* 4. 挂载被静态区 100% 占满的前置目录 [0, tail_dir)（无需挂载位图页） */
     for (d = 0U; d < tail_dir; d++) {
         if (!pcpu_populate_range(d, 0U, PCPU_PAGES_PER_DIR - 1U, TRUE)) {
             PR_ERROR("percpu: failed to populate full static dir %u\n", d);
@@ -49,7 +47,7 @@ boolean percpu_static_init() {
         }
     }
 
-    /* 5. 若存在静态尾部零头，直接复用 pcpu_activate_dir + pcpu_populate_range 统一建表并锁定静态位 */
+    /* 5. 若存在静态尾部零头，复用 pcpu_activate_dir + pcpu_populate_range 并永久锁定静态位 */
     uint32 first_uninit_dir = tail_dir;
     if (tail_bits > 0U) {
         uint32 tail_static_pages = static_pages - (tail_dir * PCPU_PAGES_PER_DIR);
@@ -63,10 +61,10 @@ boolean percpu_static_init() {
             return FALSE;
         }
 
-        /* 永久锁定前置静态位：防止动态分配覆盖、防止静态页判空或卸载位图 */
+        /* 永久锁定前置静态位：防覆盖、防静态页判空、防静态尾目录卸载位图页 */
         pcpu_dir_entry_t *dir = &g_pcpu.dirs[tail_dir];
-        bitmap_set_range(dir->alloc_map, 0U, tail_bits);
-        bitmap_set_bit(dir->bound_map, tail_bits - 1U);
+        bitmap_set_range(PCPU_ALLOC_MAP(dir), 0U, tail_bits);
+        bitmap_set_bit(PCPU_BOUND_MAP(dir), tail_bits - 1U);
 
         dir->free_bits   = (uint16)(PCPU_BMAP_BITS - tail_bits);
         dir->first_free  = (uint16)tail_bits;
@@ -92,12 +90,5 @@ boolean percpu_static_init() {
     asm_wrmsr(GS_BASE_MSR, vaddr_base);
     THIS_CCB->self = (void *)vaddr_base;
 
-    g_pcpu.state = PCPU_STATE_EARLY;
     return TRUE;
-}
-
-void alloc_percpu_dynamic_enable(void) {
-    if (g_pcpu.state == PCPU_STATE_EARLY) {
-        g_pcpu.state = PCPU_STATE_READY;
-    }
 }

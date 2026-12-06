@@ -294,8 +294,6 @@ void buddy_system_init(void) {
 
     /* 6. 一行完成 PMM 静态分支门面升级（VMM 与 Per-CPU 自动切到 Buddy） */
     pmm_mark_buddy_ready();
-    alloc_percpu_dynamic_enable();
-    alloc_percpu_dynamic_enable();
     pcp_pageset_t *pcp = this_cpu_ptr(&pcp_pageset);
     list_head_init(&pcp->list);
 

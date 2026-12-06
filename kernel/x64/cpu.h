@@ -38,7 +38,7 @@ typedef struct {
     uint64    *cpu_possible_mask;       /* 动态位图：所有可能存在的 CPU (含热插拔预留核) */
     uint64    *cpu_present_mask;        /* 动态位图：开机时已启用的物理/虚拟 CPU */
     uint64    *cpu_online_mask;         /* 动态位图：当前已上线运行调度的 CPU */
-    uint32     nr_possible_cpus;        /* 系统最大可能核心数 (Enabled + Online Capable，封顶 CONFIG_NR_CPUS) */
+    uint32     nr_possible_cpus;        /* 系统最大可能核心数 (Enabled + Online Capable) */
     uint32     nr_present_cpus;         /* 开机时已启用的物理/虚拟核心数 (仅统计 Enabled == 1) */
     uint32     nr_online_cpus;          /* 当前已完成初始化并在线运行的核心数 */
 } cpu_topo_t;
