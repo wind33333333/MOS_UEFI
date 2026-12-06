@@ -78,24 +78,6 @@ static uint32 bitmap_find_prev_one(const uint64 *map, uint32 limit_bit) {
     return (w << 6) + (63U - asm_lzcnt(val));
 }
 
-/* 在 512 位目录摘要掩码 [start, end) 内查找下一个置 1 目录号，未找到返回 end */
-static uint32 mask_find_next_one_range(const uint64 *mask, uint32 start, uint32 end) {
-    if (start >= end) return end;
-
-    uint32 w      = start >> 6;
-    uint32 bit    = start & 63U;
-    uint32 last_w = (end - 1U) >> 6;
-    uint64 val    = mask[w] & (~0ULL << bit);
-
-    while (val == 0ULL) {
-        w++;
-        if (w > last_w) return end;
-        val = mask[w];
-    }
-
-    uint32 res = (w << 6) + asm_tzcnt(val);
-    return (res < end) ? res : end;
-}
 
 /* 单缓存行（64 B = 8 个 uint64）无分支判空：静态页因前置保留位恒为 1 永不判空 */
 static inline boolean pcpu_page_is_empty(const uint64 *alloc_map, uint32 pg) {
@@ -454,7 +436,7 @@ static uint64 pcpu_try_active_dirs(uint32 need_bits, uint32 align_bits, boolean 
     uint32 dir_idx = 0U;
 
     while (dir_idx < PCPU_DIR_COUNT) {
-        dir_idx = mask_find_next_one_range(g_pcpu.avail_mask, dir_idx, PCPU_DIR_COUNT);
+        dir_idx = bitmap_find_next_one(g_pcpu.avail_mask, PCPU_DIR_COUNT, dir_idx);
         if (dir_idx >= PCPU_DIR_COUNT) break;
 
         uint32 alloc_pos = 0U;
@@ -472,7 +454,7 @@ static uint64 pcpu_try_active_dirs(uint32 need_bits, uint32 align_bits, boolean 
 }
 
 static uint64 pcpu_try_uninit_dir(uint32 need_bits) {
-    uint32 dir_idx = mask_find_next_one_range(g_pcpu.uninit_mask, 0U, PCPU_DIR_COUNT);
+    uint32 dir_idx = bitmap_find_next_one(g_pcpu.uninit_mask, PCPU_DIR_COUNT, 0U);
     if (dir_idx >= PCPU_DIR_COUNT) return 0ULL;
 
     if (!pcpu_activate_dir(dir_idx)) return 0ULL;
