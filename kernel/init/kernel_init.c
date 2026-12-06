@@ -126,8 +126,7 @@ void kernel_init(void) {
     cpu_topo_init();                                            //cpu拓扑
     numa_node_init();                                           //numa节点初始化
     kpage_table_init();                                         //初始化正式内核页表
-
-    alloc_percpu_early_init(vm_layout.percpu_vaddr_start,(void*)_init_percpu_static_va,_end_percpu_static - _start_percpu_static,cpu_topo.nr_possible_cpus);
+    percpu_static_init();                                       //percpu静态区初始化
     buddy_system_init();                                        //初始化伙伴系统
     page_t *p = buddy_alloc_pages(0);
     uint64 *i = pa_to_va(page_to_pa(p));

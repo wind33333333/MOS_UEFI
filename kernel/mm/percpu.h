@@ -183,13 +183,9 @@ boolean pcpu_populate_range(uint32 dir_idx, uint32 pg_start, uint32 pg_end, bool
  * 7. 对外生命周期、拓扑查询、动态分配与收缩接口
  * ========================================================================= */
 
-boolean alloc_percpu_early_init(uint64 vaddr_base,
-                                const void *template_vaddr,
-                                uint64 static_size,
-                                uint32 nr_cpus);
+boolean percpu_static_init();
 void    alloc_percpu_setup_cpu_gs(uint32 cpu_id);
 void    alloc_percpu_dynamic_enable(void);
-
 uint64  alloc_percpu_get_base(void);
 uint32  alloc_percpu_get_nr_cpus(void);
 void    alloc_percpu_get_stats(pcpu_stats_t *out_stats);

@@ -7,10 +7,11 @@
  *   2. 绕开 alloc_percpu_align 的 32 KB 上限与偏移 0 冲突，直接从偏移 0 挂载静态区；
  *   3. 静态尾目录激活后永久锁定前置静态位，随后与纯动态目录完全统一管理。
  */
-boolean percpu_early_init(uint64 vaddr_base,
-                                const void *template_vaddr,
-                                uint64 static_size,
-                                uint32 nr_cpus) {
+boolean percpu_static_init() {
+    uint64 vaddr_base =  vm_layout.percpu_vaddr_start;
+    void *template_vaddr = (void*)_init_percpu_static_va;
+    uint64 static_size = _end_percpu_static - _start_percpu_static;
+    uint32 nr_cpus = cpu_topo.nr_possible_cpus;
     uint32 d;
 
     /* 1. 入参校验 */
