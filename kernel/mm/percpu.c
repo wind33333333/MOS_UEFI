@@ -183,11 +183,11 @@ static boolean pcpu_activate_dir(uint32 dir_idx) {
     dir->alloc_map             = alloc_map;
     dir->bound_map             = bound_map;
     dir->populated_map         = 0ULL;
+    dir->empty_map            = 0ULL;
     dir->free_bits             = (uint16)PCPU_BMAP_BITS;
     dir->first_free            = 0U;
     dir->high_water            = 0U;
     dir->contig_hint           = (uint16)PCPU_BMAP_BITS;
-    g_pcpu.empty_maps[dir_idx] = 0ULL;
 
     pcpu_mask_clear(g_pcpu.uninit_mask, dir_idx);
     pcpu_mask_clear(g_pcpu.empty_dir_mask, dir_idx);
@@ -212,11 +212,11 @@ static void pcpu_deactivate_dir(uint32 dir_idx) {
     dir->alloc_map             = NULL;
     dir->bound_map             = NULL;
     dir->populated_map         = 0ULL;
+    dir->empty_map            = 0ULL;
     dir->free_bits             = 0U;
     dir->first_free            = 0U;
     dir->high_water            = 0U;
     dir->contig_hint           = 0U;
-    g_pcpu.empty_maps[dir_idx] = 0ULL;
 
     pcpu_mask_clear(g_pcpu.avail_mask, dir_idx);
     pcpu_mask_clear(g_pcpu.empty_dir_mask, dir_idx);
@@ -280,7 +280,7 @@ static void pcpu_unpopulate_pages(uint32 dir_idx, uint64 unmap_mask) {
 
 /*
  * 空页滞回回收核心函数（调用方必须持有 g_pcpu.lock）：
- *   target_empty : 回收目标水位（如常规滞回传 PCPU_EMPTY_PAGES_LOW，OOM/收缩器传 0）
+ *   target_empty : 回收目标水位（常规滞回传 PCPU_EMPTY_PAGES_LOW，OOM/收缩器传 0）
  *   skip_dir     : 需要保护的目录号（避免误卸载正在提交分配的目录；无保护时传 PCPU_DIR_COUNT）
  *   skip_pg_mask : 在 skip_dir 内禁止回收的页掩码（保护本次即将复用的目标页区间）
  * 策略：
@@ -301,7 +301,8 @@ static uint32 pcpu_reclaim_empty_pages_locked(uint32 target_empty,
         }
         search_limit = dir_idx;
 
-        uint64 cand_mask = g_pcpu.empty_maps[dir_idx];
+        pcpu_dir_entry_t *dir = &g_pcpu.dirs[dir_idx];
+        uint64 cand_mask      = dir->empty_map;
         if (dir_idx == skip_dir) {
             cand_mask &= (~skip_pg_mask);
         }
@@ -323,11 +324,9 @@ static uint32 pcpu_reclaim_empty_pages_locked(uint32 target_empty,
         }
 
         if (unmap_mask != 0ULL) {
-            pcpu_dir_entry_t *dir = &g_pcpu.dirs[dir_idx];
-
-            /* 先更新滞回缓冲与挂载掩码，再执行页表解除与物理页归还 */
-            g_pcpu.empty_maps[dir_idx] &= (~unmap_mask);
-            if (g_pcpu.empty_maps[dir_idx] == 0ULL) {
+            /* 先更新目录内滞回掩码与挂载掩码，再执行页表解除与物理页归还 */
+            dir->empty_map &= (~unmap_mask);
+            if (dir->empty_map == 0ULL) {
                 pcpu_mask_clear(g_pcpu.empty_dir_mask, dir_idx);
             }
 
@@ -506,14 +505,14 @@ static boolean pcpu_commit_in_dir(uint32 dir_idx, uint32 alloc_pos, uint32 need_
     bitmap_set_range(dir->alloc_map, alloc_pos, need_bits);
     bitmap_set_bit(dir->bound_map, end_bit_incl);
 
-    /* 第四步：若本次分配复用了滞回缓冲中的空页，将其从 empty_maps 中摘除并扣减统计 */
+    /* 第四步：若本次分配复用了滞回缓冲中的空页，将其从 dir->empty_map 摘除并扣减统计 */
     uint32 pg_cnt      = (pg_end - pg_start) + 1U;
     uint64 range_mask  = (pg_cnt >= 64U) ? (~0ULL) : (((1ULL << pg_cnt) - 1ULL) << pg_start);
-    uint64 reused_mask = g_pcpu.empty_maps[dir_idx] & range_mask;
+    uint64 reused_mask = dir->empty_map & range_mask;
     if (reused_mask != 0ULL) {
-        g_pcpu.empty_maps[dir_idx]  &= (~reused_mask);
+        dir->empty_map              &= (~reused_mask);
         g_pcpu.stats.empty_4k_pages -= asm_popcnt(reused_mask);
-        if (g_pcpu.empty_maps[dir_idx] == 0ULL) {
+        if (dir->empty_map == 0ULL) {
             pcpu_mask_clear(g_pcpu.empty_dir_mask, dir_idx);
         }
     }
@@ -711,8 +710,8 @@ void free_percpu(void *ptr) {
     g_pcpu.stats.total_alloc_bytes -= (((uint64)bit_count) << PCPU_MIN_ALLOC_SHIFT);
 
     /*
-     * 6. 单缓存行空页检测并登记入滞回缓冲：
-     *    纯动态 4 KB 页全空后先挂入 empty_maps 暂缓解除映射，避免高频分配/释放抖动；
+     * 6. 单缓存行空页检测并登记入本目录滞回缓冲：
+     *    纯动态 4 KB 页全空后先记入 dir->empty_map 暂缓解除映射，避免高频分配/释放抖动；
      *    静态尾共享页因前置静态位恒为 1，pcpu_page_is_empty 恒返回 FALSE，绝不误入缓冲。
      */
     uint32 pg_start         = bit_start >> PCPU_BITS_PER_PAGE_SHIFT;
@@ -723,14 +722,14 @@ void free_percpu(void *ptr) {
     for (pg = pg_start; pg <= pg_end; pg++) {
         uint64 bit = 1ULL << pg;
         if ((dir->populated_map & bit) != 0ULL &&
-            (g_pcpu.empty_maps[dir_idx] & bit) == 0ULL &&
+            (dir->empty_map & bit) == 0ULL &&
             pcpu_page_is_empty(dir->alloc_map, pg)) {
             newly_empty_mask |= bit;
         }
     }
 
     if (newly_empty_mask != 0ULL) {
-        g_pcpu.empty_maps[dir_idx] |= newly_empty_mask;
+        dir->empty_map |= newly_empty_mask;
         pcpu_mask_set(g_pcpu.empty_dir_mask, dir_idx);
         g_pcpu.stats.empty_4k_pages += asm_popcnt(newly_empty_mask);
     }

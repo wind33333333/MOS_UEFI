@@ -85,10 +85,11 @@ typedef enum pcpu_state_e {
 } pcpu_state_e;
 
 /*
- * 一级目录项（严格保持 32 字节，2 项精准填满 1 条 64 B 缓存行）：
+ * 一级目录项（40 字节内聚布局：将目录的所有位图指针、页状态与游标集中管理）：
  *   alloc_map     : 独立 4 KB 页（1=已占, 0=空闲），NULL 表示目录未激活
  *   bound_map     : 独立 4 KB 页（1=对象末位, 0=非末位），用于 free_percpu O(1) 还原对象长度
  *   populated_map : 64-bit 页挂载掩码，第 pg 位为 1 表示第 pg 张 4 KB 页已全核挂载物理页
+ *   empty_map     : 64-bit 滞回空页掩码（恒为 populated_map 的子集），1 表示已挂载且全空
  *   free_bits     : 目录内当前空闲 8 B 单元数（0 .. 32768，完整落入 uint16）
  *   first_free    : 最低空闲位下标（全满时为 32768）
  *   high_water    : 精确高水位游标，[high_water, 32768) 区间恒为空，支撑 O(1) Bump 分配
@@ -98,6 +99,7 @@ typedef struct pcpu_dir_entry_t {
     uint64 *alloc_map;
     uint64 *bound_map;
     uint64  populated_map;
+    uint64  empty_map;
     uint16  free_bits;
     uint16  first_free;
     uint16  high_water;
@@ -117,8 +119,6 @@ typedef struct pcpu_stats_t {
 
 /*
  * Per-CPU 分配器统一管理控制块（常驻核心 .bss，全子系统唯一全局实例 g_pcpu）：
- *   将滞回缓冲位图 empty_dir_mask / empty_maps 与 dirs[] 并行存放，既维持 dirs[] 每项
- *   严格 32 B 缓存行对齐，又支持回收路径按 64 B 摘要掩码快速定位含空页目录。
  */
 typedef struct pcpu_mgr_t {
     /* 1. 核心窗口参数与并发控制（热读元数据集中在首条缓存行） */
@@ -133,10 +133,7 @@ typedef struct pcpu_mgr_t {
     uint64           uninit_mask[PCPU_MASK_WORDS];    /* 未激活的纯动态候选目录 */
     uint64           empty_dir_mask[PCPU_MASK_WORDS]; /* 持有滞回缓冲空页的目录 */
 
-    /* 3. 每目录滞回空页位图（512 * 8 B = 4 KB；恒为 dirs[d].populated_map 的子集） */
-    uint64           empty_maps[PCPU_DIR_COUNT];
-
-    /* 4. 一级目录数组（512 * 32 B = 16 KB） */
+    /* 3. 一级目录数组（512 * 40 B = 20 KB） */
     pcpu_dir_entry_t dirs[PCPU_DIR_COUNT];
 } pcpu_mgr_t;
 
