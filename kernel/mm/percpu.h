@@ -107,9 +107,9 @@ typedef struct pcpu_mgr_t {
     uint32           empty_4k_pages; /* 单核口径下滞回缓冲中的 4 KB 空页数 */
     uint32           static_end_off; /* 静态区结束字节偏移（free_percpu 防误释放边界） */
 
-    uint64           avail_mask[PCPU_MASK_WORDS]     __attribute__((aligned(64))); /* 已激活且未满目录 */
-    uint64           uninit_mask[PCPU_MASK_WORDS]    __attribute__((aligned(64))); /* 未激活纯动态目录 */
-    uint64           empty_dir_mask[PCPU_MASK_WORDS] __attribute__((aligned(64))); /* 持有滞回空页目录 */
+    uint64           avail_mask[PCPU_MASK_WORDS]; /* 已激活且未满目录 */
+    uint64           uninit_mask[PCPU_MASK_WORDS]; /* 未激活纯动态目录 */
+    uint64           empty_dir_mask[PCPU_MASK_WORDS]; /* 持有滞回空页目录 */
 
     pcpu_dir_entry_t dirs[PCPU_DIR_COUNT];
 } pcpu_mgr_t;
