@@ -138,10 +138,10 @@ static inline page_t *compound_head(page_t *page) {
     return page;
 }
 
-page_t *alloc_pages_node(uint32 order, uint8 target_nid);
+page_t *buddy_alloc_pages_node(uint32 order, uint8 target_nid);
 // 兼容接口：暴露给外界的无状态调用
 page_t *alloc_pages(uint32 order) {
-    return alloc_pages_node(order, NUMA_NO_NODE);
+    return buddy_alloc_pages_node(order, NUMA_NO_NODE);
 };
 void __buddy_free_locked(numa_zone_t *zone, page_t *page, uint32 order, uint8 nid);
-void free_pages(page_t *page);
+void buddy_free_pages(page_t *page);

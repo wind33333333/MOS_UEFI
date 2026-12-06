@@ -1,5 +1,5 @@
-#include "pmm.h"
-#include "pmm_init.h"
+#include "buddy.h"
+#include "buddy_init.h"
 #include "../mm/percpu.h"
 #include "memblock_init.h"
 #include "slub.h"
@@ -295,7 +295,7 @@ void buddy_system_init(void) {
     // 6. 将 NUMA 伙伴系统正式绑定到 VMM 物理页回调接口，完成控制权交接
     //    (注：此后严禁再调用 memblock_alloc*，如需强约束可在此调用 memblock_mark_retired())
     kernel_space.ops.alloc_pages  = alloc_pages;
-    kernel_space.ops.free_pages   = free_pages;
+    kernel_space.ops.free_pages   = buddy_free_pages;
     kernel_space.ops.page_to_phys = page_to_pa;
     kernel_space.ops.phys_to_page = pa_to_page;
     kernel_space.ops.phys_to_virt = pa_to_va;

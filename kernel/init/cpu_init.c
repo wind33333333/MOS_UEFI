@@ -5,7 +5,7 @@
 #include "printk.h"
 #include "slub.h"
 #include "alternative_init.h"
-#include "pmm.h"
+#include "buddy.h"
 #include "../mm/percpu.h"
 #include "../x64/gdt_tss.h"
 #include "../sched/task.h"

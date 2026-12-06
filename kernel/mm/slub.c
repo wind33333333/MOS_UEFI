@@ -1,7 +1,7 @@
 #include "../include/slub.h"
 #include "percpu.h"
 #include "../x64/cpu.h"
-#include "../include/pmm.h"
+#include "../include/buddy.h"
 #include "printk.h"
 
 
@@ -75,7 +75,7 @@ void create_cache(char *cache_name, kmem_cache_t *cache, uint32 object_size) {
 }
 
 static inline page_t *new_slub(kmem_cache_t *cache, uint8 nid) {
-    page_t *slub = alloc_pages_node(cache->order_per_slub, nid);
+    page_t *slub = buddy_alloc_pages_node(cache->order_per_slub, nid);
     if (!slub) return NULL;
 
     slub->flags |= (1ULL << PG_SLUB);
@@ -206,7 +206,7 @@ int32 kmem_cache_free(kmem_cache_t *cache, void *object) {
 
             object_slub->flags &= ~(1ULL << PG_SLUB);
             object_slub->slub_cache = NULL;
-            free_pages(object_slub);
+            buddy_free_pages(object_slub);
 
             cache->total_free -= cache->object_per_slub;
             cache->slub_count--;

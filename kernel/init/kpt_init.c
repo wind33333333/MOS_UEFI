@@ -1,7 +1,7 @@
 #include "kpt_init.h"
 #include "../include/vmm.h"
 #include "memblock_init.h"
-#include "pmm.h"
+#include "buddy.h"
 #include "printk.h"
 #include "slub.h"
 #include "../mm/tlb.h"

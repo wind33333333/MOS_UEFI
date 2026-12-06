@@ -1,4 +1,4 @@
-#include "../include/pmm.h"
+#include "../include/buddy.h"
 #include "percpu.h"
 #include "../x64/cpu.h"
 #include "../include/printk.h"
@@ -184,7 +184,7 @@ static void pcp_drain_batch(pcp_pageset_t *pcp, uint32 count_to_drain) {
 // =========================================================================
 // Per-CPU 初始化接口：BSP 在 buddy_system_init 末尾调用，各 AP 在初始化 CCB 后调用
 // =========================================================================
-void pcp_init_cpu(void) {
+void buddy_pcp_init_cpu(void) {
     uint64 irq_flags;
     local_irq_save(&irq_flags);
 
@@ -232,7 +232,7 @@ void pcp_drain_local(void) {
 // =========================================================================
 // 分配器：集成 PCP 无锁单页快路径 + NUMA Buddy 慢路径
 // =========================================================================
-page_t *alloc_pages_node(uint32 order, uint8 target_nid) {
+page_t *buddy_alloc_pages_node(uint32 order, uint8 target_nid) {
     if (order > MAX_ORDER) return NULL;
 
     // 1. 推导并归一化目标 NUMA 节点
@@ -329,7 +329,7 @@ page_t *alloc_pages_node(uint32 order, uint8 target_nid) {
 // =========================================================================
 // 回收器：集成 PCP 无锁单页快路径 + 高水位批量回流 + NUMA Buddy 慢路径
 // =========================================================================
-void free_pages(page_t *page) {
+void buddy_free_pages(page_t *page) {
     if (!page) return;
 
     // 1. 拦截非法传入的复合页尾页

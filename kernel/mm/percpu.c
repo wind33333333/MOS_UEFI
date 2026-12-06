@@ -1,5 +1,5 @@
 #include "percpu.h"
-#include "pmm.h"
+#include "buddy.h"
 #include "printk.h"
 
 /* =========================================================================
@@ -171,7 +171,7 @@ static boolean pcpu_activate_dir(uint32 dir_idx) {
         }
     }
     if (bound_page == NULL) {
-        free_pages(alloc_page);
+        buddy_free_pages(alloc_page);
         return FALSE;
     }
 
@@ -223,8 +223,8 @@ static void pcpu_deactivate_dir(uint32 dir_idx) {
     pcpu_mask_set(g_pcpu.uninit_mask, dir_idx);
     g_pcpu.stats.active_dirs--;
 
-    free_pages(pa_to_page(alloc_phys));
-    free_pages(pa_to_page(bound_phys));
+    buddy_free_pages(pa_to_page(alloc_phys));
+    buddy_free_pages(pa_to_page(bound_phys));
 }
 
 /* =========================================================================
@@ -381,7 +381,7 @@ static boolean pcpu_populate_range(uint32 dir_idx, uint32 pg_start, uint32 pg_en
             uint32 cpu;
 
             for (cpu = 0U; cpu < g_pcpu.stats.nr_cpus; cpu++) {
-                page_t *page = alloc_pages_node(0, cpu_lid_to_numa_lid(cpu));
+                page_t *page = buddy_alloc_pages_node(0, cpu_lid_to_numa_lid(cpu));
                 if (page == NULL) {
                     pcpu_rollback_pages(dir_idx, newly_pop_mask, pg, cpu);
                     failed = TRUE;
@@ -392,7 +392,7 @@ static boolean pcpu_populate_range(uint32 dir_idx, uint32 pg_start, uint32 pg_en
                 uint64 vaddr = pcpu_cpu_off_to_va(cpu, pg_off);
                 if (vm_map_range(&kernel_space, vaddr, phys, PAGE_4K_SIZE,
                                  PAGE_KERNEL_DATA_RW | SW_FLAG_MAX_4K) != VM_SUCCESS) {
-                    free_pages(page);
+                    buddy_free_pages(page);
                     pcpu_rollback_pages(dir_idx, newly_pop_mask, pg, cpu);
                     failed = TRUE;
                     break;

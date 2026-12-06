@@ -1,5 +1,5 @@
 #include "../include/vmalloc.h"
-#include "../include/pmm.h"
+#include "../include/buddy.h"
 #include "../include/slub.h"
 #include "../include/printk.h"
 

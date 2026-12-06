@@ -1,7 +1,7 @@
 #include "../include/moslib.h"
 #include "memblock_init.h"
 #include "vmm_init.h"
-#include "pmm_init.h"
+#include "buddy_init.h"
 #include "slub_init.h"
 #include "cpu_init.h"
 #include "kpt_init.h"
@@ -16,7 +16,7 @@
 #include "../x64/apic_time.h"
 #include "../include/bus.h"
 #include "intr_init.h"
-#include "pmm.h"
+#include "buddy.h"
 #include "slub.h"
 #include "../include/ioapic.h"
 #include "../drivers/hpet/hpet.h"
@@ -131,7 +131,7 @@ void kernel_init(void) {
     buddy_system_init();                                        //初始化伙伴系统
     page_t *p = alloc_pages(0);
     uint64 *i = pa_to_va(page_to_pa(p));
-    free_pages(p);
+    buddy_free_pages(p);
     page_t *p1 = alloc_pages(0);
 
     uint64* per_c = alloc_percpu(uint64);
