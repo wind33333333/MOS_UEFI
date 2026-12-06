@@ -78,7 +78,7 @@ task_t* create_user_task(void *user_entry) {
     void *kstack = kmalloc(4096 * 4);
     uint64 *rsp = (uint64 *)((uint64)kstack + 4096 * 4);
 
-    vm_space_init(&new_task->vm_space, kernel_space.paging_level, &kernel_space.ops, TRUE);
+    vm_space_init(&new_task->vm_space, kernel_space.paging_level, TRUE);
 
     new_task->kernel_rsp_top = (uint64)rsp;
 

@@ -1,5 +1,4 @@
 #pragma once
-
 #include "slub.h"
 #include "../include/moslib.h"
 #include "uefi_init.h"
@@ -32,8 +31,6 @@ typedef struct {
 
 extern memblock_t memblock;
 
-
-
 void numa_node_init(void);
 void memblock_init(void);
 uint64 memblock_alloc_node(uint64 size, uint64 align, uint8 target_nid);
@@ -51,4 +48,7 @@ static inline uint64 memblock_zalloc(uint64 size, uint64 align) {
 }
 int32 memblock_free(uint64 ptr, uint64 size);
 void memblock_set_node_by_intersection(memblock_type_t *type, uint64 srat_base, uint64 srat_size, uint8 nid);
+
+
+
 

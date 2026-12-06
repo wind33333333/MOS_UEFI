@@ -346,30 +346,6 @@ void memblock_set_node_by_intersection(memblock_type_t *mem_type, uint64 srat_ba
     }
 }
 
-// =========================================================================
-// Memblock 高阶封装，对接系统层
-// =========================================================================
-
-static page_t *memblock_alloc_pages(uint32 order) {
-    uint64 size = PAGE_4K_SIZE << order;
-    uint64 paddr = memblock_zalloc(size, size); // 默认全局分配
-    if (!paddr) return NULL;
-    return (page_t *) paddr;
-}
-
-static void memblock_free_pages(page_t *page) {
-    if (!page) return;
-    uint64 paddr = (uint64) page;
-    memblock_free(paddr, PAGE_4K_SIZE);
-}
-
-static uint64 memblock_page_to_pa(page_t *page) {
-    return (uint64) page;
-}
-
-static page_t *memblock_pa_to_page(uint64 paddr) {
-    return (page_t *) paddr;
-}
 
 #define LOW_1M_LIMIT 0x100000ULL // 低 1MB 物理内存边界 (1024 * 1024 字节)
 // =========================================================================
@@ -472,13 +448,6 @@ void memblock_init(void) {
         src_ptr += tmp_boot_info->mem_descriptor_size;
     }
 
-    // 绑定 VMM 早期物理内存分配与地址转换回调接口
-    kernel_space.ops.alloc_pages  = memblock_alloc_pages;
-    kernel_space.ops.free_pages   = memblock_free_pages;
-    kernel_space.ops.page_to_phys = memblock_page_to_pa;
-    kernel_space.ops.phys_to_page = memblock_pa_to_page;
-    kernel_space.ops.phys_to_virt = pa_to_va;
-    kernel_space.ops.virt_to_phys = va_to_pa;
 
     PR_INFO("Total Physics Memory: %d MB\n", phy_mem_size / 1024 / 1024);
 }

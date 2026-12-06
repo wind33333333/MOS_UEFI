@@ -1,4 +1,5 @@
 #pragma once
+#include "../include/buddy.h"
 #include "moslib.h"
 #include "vmm.h"
 #include "list.h"

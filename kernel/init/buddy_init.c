@@ -2,6 +2,7 @@
 #include "buddy_init.h"
 #include "../mm/percpu.h"
 #include "memblock_init.h"
+#include "../mm/pmm.h"
 #include "slub.h"
 #include "printk.h"
 
@@ -183,27 +184,6 @@ void buddy_build_zonelists(void) {
     }
 }
 
-// =========================================================================
-// 启动期专用交接接口 (供 buddy_system_init 调用，直接入库 Buddy)
-// =========================================================================
-void buddy_init_free_block(page_t *page, uint32 order, uint8 nid) {
-    if (!page || order > MAX_ORDER) return;
-    if (nid >= buddy_system.active_nodes) nid = 0;
-
-    uint64 num_pages = 1ULL << order;
-    for (uint64 i = 0; i < num_pages; i++) {
-        page[i].refcount = 0;
-        page[i].compound_head = 0;
-        page[i].order = 0;
-        page_reset_flags_keep_nid(&page[i], nid);
-    }
-
-    numa_zone_t *zone = &buddy_system.zones[nid];
-    uint64 irq_flags;
-    spin_lock_irqsave(&zone->lock,&irq_flags);
-    __buddy_free_locked(zone, page, order, nid);
-    spin_unlock_irqrestore(&zone->lock, irq_flags);
-}
 
 // =========================================================================
 // 总入口：先消毒，再映射
@@ -292,15 +272,29 @@ void buddy_system_init(void) {
         }
     }
 
-    // 6. 将 NUMA 伙伴系统正式绑定到 VMM 物理页回调接口，完成控制权交接
-    //    (注：此后严禁再调用 memblock_alloc*，如需强约束可在此调用 memblock_mark_retired())
-    kernel_space.ops.alloc_pages  = alloc_pages;
-    kernel_space.ops.free_pages   = buddy_free_pages;
-    kernel_space.ops.page_to_phys = page_to_pa;
-    kernel_space.ops.phys_to_page = pa_to_page;
-    kernel_space.ops.phys_to_virt = pa_to_va;
-    kernel_space.ops.virt_to_phys = va_to_pa;
+    /* 5.5 标记 memblock.reserved 页状态：固件/低 1MB 打 PG_RESERVED，早期分配 RAM 设 refcount=1 以便合法回收 */
+    for (uint32 i = 0; i < memblock.reserved.count; i++) {
+        memblock_region_t *r = &memblock.reserved.region[i];
+        uint64 start_pa = PAGE_4K_ALIGN_DOWN(r->base);
+        uint64 end_pa   = PAGE_4K_ALIGN(r->base + r->size);
+        uint8  nid      = (r->nid == NUMA_NO_NODE || r->nid >= buddy_system.active_nodes) ? 0 : r->nid;
+        boolean reclaimable = (r->type == EFI_CONVENTIONAL_MEMORY && start_pa >= 0x100000ULL);
 
+        for (uint64 pa = start_pa; pa < end_pa; pa += PAGE_4K_SIZE) {
+            page_t *p = pa_to_page(pa);
+            page_reset_flags_keep_nid(p, nid);
+            p->order = 0;
+            if (reclaimable) {
+                p->refcount = 1; /* 兼容 buddy_free_pages() 的引用计数递减校验 */
+            } else {
+                p->flags |= (1ULL << PG_RESERVED);
+            }
+        }
+    }
+
+    /* 6. 一行完成 PMM 静态分支门面升级（VMM 与 Per-CPU 自动切到 Buddy） */
+    pmm_mark_buddy_ready();
+    alloc_percpu_dynamic_enable();
     alloc_percpu_dynamic_enable();
     pcp_pageset_t *pcp = this_cpu_ptr(&pcp_pageset);
     list_head_init(&pcp->list);

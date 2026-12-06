@@ -400,7 +400,7 @@ void *vmalloc(uint64 size) {
 
     // 物理分配并逐页建立映射
     while (page_count--) {
-        page_t *page = alloc_pages(0);
+        page_t *page = buddy_alloc_pages(0);
         if (!page) {
             // 🚨 极端情况：分配到一半物理内存枯竭，必须执行严谨的回滚清理！
             vm_unmap_range(&kernel_space, vmap->va_start, va - vmap->va_start, UNMAP_FLAG_FREE_PHYS);

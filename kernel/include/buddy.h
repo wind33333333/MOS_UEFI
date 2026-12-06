@@ -2,7 +2,6 @@
 #include "moslib.h"
 #include "../include/vmm.h"
 #include "list.h"
-#include "../init/memblock_init.h"
 #include "../x64/numa_node.h"
 
 // 伙伴系统支持的最大阶数 (例如 10 阶对应 4KB * 2^10 = 4MB 的连续大块)
@@ -15,6 +14,8 @@
 #define PG_SLUB     1      /* 页面已交由 SLUB/SLAB 分配器管理，kmalloc 专用 */
 #define PG_HEAD     2      /* 复合页面 (Compound Page) 的首节点 */
 #define PG_BUDDY    3      /* 页面当前处于闲置状态，归属伙伴系统空闲链表 */
+#define PG_PCP       4  /* 修正：不再与 PG_BUDDY 冲突 */
+#define PG_RESERVED  5  /* 固件 / 低 1 MB / MMIO 不可释放保留页 */
 
 // NUMA Node ID 占据 flags 的最顶端 8 位 (Bit 56 ~ 63)
 #define PG_NID_SHIFT    56
@@ -62,9 +63,6 @@ typedef struct {
     numa_zone_t zones[CONFIG_NUMA_NODES];
 } buddy_system_t;
 
-
-// 在 page->flags 标志位定义中增加 PCP 专属状态位
-#define PG_PCP           3       // 该页当前寄存在某个 CPU 的 PCP 本地缓存中 (此时 PG_BUDDY 必为 0)
 
 // 默认水位线参数 (可在 pcp_init_cpu 中按节点总内存动态微调)
 #define PCP_BATCH_MIN    8       // 极小内存节点下的最小批处理数
@@ -140,8 +138,11 @@ static inline page_t *compound_head(page_t *page) {
 
 page_t *buddy_alloc_pages_node(uint32 order, uint8 target_nid);
 // 兼容接口：暴露给外界的无状态调用
-page_t *alloc_pages(uint32 order) {
+#define NUMA_NO_NODE 0xFF
+static inline page_t *buddy_alloc_pages(uint32 order) {
     return buddy_alloc_pages_node(order, NUMA_NO_NODE);
-};
+}
 void __buddy_free_locked(numa_zone_t *zone, page_t *page, uint32 order, uint8 nid);
 void buddy_free_pages(page_t *page);
+
+void buddy_init_free_block(page_t *page, uint32 order, uint8 nid);
