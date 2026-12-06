@@ -96,8 +96,8 @@ typedef enum pcpu_state_e {
  *   contig_hint   : 惰性最大连续空闲上界（永不低估，用于零访存剪枝跳过碎片目录）
  */
 typedef struct pcpu_dir_entry_t {
-    uint64 *alloc_map;
-    uint64 *bound_map;
+    uint64  *alloc_map;
+    uint64  *bound_map;
     uint64  populated_map;
     uint64  empty_map;
     uint16  free_bits;
