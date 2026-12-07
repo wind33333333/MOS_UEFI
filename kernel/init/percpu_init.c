@@ -10,7 +10,6 @@
 boolean percpu_static_init(void) {
     uint64 vaddr_base     = vm_layout.percpu_vaddr_start;
     void  *template_vaddr = (void *)_init_percpu_static_va;
-    /* 强制按字节地址差值计算，免疫链接脚本符号声明类型差异 */
     uint64 static_size    = (uint64)_end_percpu_static - (uint64)_start_percpu_static;
     uint32 nr_cpus        = cpu_topo.nr_possible_cpus;
     uint32 d;
@@ -48,7 +47,6 @@ boolean percpu_static_init(void) {
     }
 
     /* 5. 若存在静态尾部零头，复用 pcpu_activate_dir + pcpu_populate_range 并永久锁定静态位 */
-    uint32 first_uninit_dir = tail_dir;
     if (tail_bits > 0U) {
         uint32 tail_static_pages = static_pages - (tail_dir * PCPU_PAGES_PER_DIR);
 
@@ -70,8 +68,6 @@ boolean percpu_static_init(void) {
         dir->first_free  = (uint16)tail_bits;
         dir->high_water  = (uint16)tail_bits;
         dir->contig_hint = dir->free_bits;
-
-        first_uninit_dir = tail_dir + 1U;
     }
 
     /* 6. 拷贝静态模板段初值到各核窗口头部 */
@@ -81,7 +77,7 @@ boolean percpu_static_init(void) {
         }
     }
 
-    /* 8. 配置 BSP（CPU 0）的 %gs 基址与偏移 0 自引用指针 */
+    /* 7. 配置 BSP（CPU 0）的 %gs 基址与偏移 0 自引用指针 */
     asm_wrmsr(GS_BASE_MSR, vaddr_base);
     THIS_CCB->self = (void *)vaddr_base;
 

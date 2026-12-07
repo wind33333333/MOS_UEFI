@@ -78,7 +78,6 @@ static uint32 bitmap_find_prev_one(const uint64 *map, uint32 limit_bit) {
     return (w << 6) + (63U - asm_lzcnt(val));
 }
 
-
 /* 单缓存行（64 B = 8 个 uint64）无分支判空：静态页因前置保留位恒为 1 永不判空 */
 static inline boolean pcpu_page_is_empty(const uint64 *alloc_map, uint32 pg) {
     uint32 base = pg << 3;
@@ -89,12 +88,17 @@ static inline boolean pcpu_page_is_empty(const uint64 *alloc_map, uint32 pg) {
     return (acc == 0ULL) ? TRUE : FALSE;
 }
 
+/* 获取动态区可参与扫描的最低目录号（自动跳过满载静态前缀目录） */
+static inline uint32 pcpu_first_dyn_dir(void) {
+    return g_pcpu.static_end_off >> PCPU_BMAP_SPAN_SHIFT;
+}
+
 static uint32 pcpu_reclaim_empty_pages_locked(uint32 target_empty,
                                               uint32 skip_dir,
                                               uint64 skip_pg_mask);
 
 /* =========================================================================
- * 2. 统一目录双位图页激活与卸载（单次 order-1 连续 8 KB 分配，兼容 memblock/Buddy）
+ * 2. 统一目录双位图页激活与卸载（单次 order-1 连续 8 KB 分配）
  * ========================================================================= */
 
 boolean pcpu_activate_dir(uint32 dir_idx) {
@@ -119,12 +123,14 @@ boolean pcpu_activate_dir(uint32 dir_idx) {
     dir->high_water    = 0U;
     dir->contig_hint   = (uint16)PCPU_BMAP_BITS;
 
-    pcpu_mask_clear(g_pcpu.empty_dir_mask, dir_idx);
-    pcpu_mask_set(g_pcpu.avail_mask, dir_idx);
+    /* 推高活跃目录扫描上界 */
+    if (dir_idx + 1U > g_pcpu.max_active_dir) {
+        g_pcpu.max_active_dir = dir_idx + 1U;
+    }
     return TRUE;
 }
 
-/* 卸载全空且不再持有滞回缓冲页的纯动态目录，一次性归还 order-1 双位图页 */
+/* 卸载全空且不再持有滞回缓冲页的纯动态目录，并顺势收缩 max_active_dir */
 static void pcpu_deactivate_dir(uint32 dir_idx) {
     pcpu_dir_entry_t *dir = &g_pcpu.dirs[dir_idx];
     if (dir->bmap == NULL) {
@@ -141,43 +147,24 @@ static void pcpu_deactivate_dir(uint32 dir_idx) {
     dir->high_water    = 0U;
     dir->contig_hint   = 0U;
 
-    pcpu_mask_clear(g_pcpu.avail_mask, dir_idx);
-    pcpu_mask_clear(g_pcpu.empty_dir_mask, dir_idx);
+    /* 若卸载的是最高活跃目录，向左精确回退 max_active_dir 保持扫描区间紧凑 */
+    if (dir_idx + 1U == g_pcpu.max_active_dir) {
+        uint32 start_dir = pcpu_first_dyn_dir();
+        uint32 limit     = dir_idx;
+        while (limit > start_dir && g_pcpu.dirs[limit - 1U].bmap == NULL) {
+            limit--;
+        }
+        g_pcpu.max_active_dir = limit;
+    }
 
     pmm_free(bmap_phys, 1);
 }
 
 /* =========================================================================
- * 3. 纯 4 KB 数据页统一 NUMA 挂载（静态/动态共用）与滞回批量回收
+ * 3. 纯 4 KB 数据页统一 NUMA 挂载（静态/动态共用）与连续段合并解映射
  * ========================================================================= */
 
-static void pcpu_rollback_pages(uint32 dir_idx, uint64 rollback_mask,
-                                uint32 partial_pg, uint32 partial_cpu_end) {
-    uint64 dir_base_off = ((uint64)dir_idx) << PCPU_BMAP_SPAN_SHIFT;
-    uint32 cpu;
-
-    /* 1. 回滚当前失败页上已映射的部分 CPU 副本（VMM 内部统一调 pmm_free 释放物理页） */
-    if (partial_cpu_end > 0U) {
-        uint64 pg_off = dir_base_off + (((uint64)partial_pg) << PCPU_PAGE_SHIFT);
-        for (cpu = 0U; cpu < partial_cpu_end; cpu++) {
-            vm_unmap_range(&kernel_space, pcpu_cpu_off_to_va(cpu, pg_off),
-                           PAGE_4K_SIZE, UNMAP_FLAG_FREE_PHYS);
-        }
-    }
-
-    /* 2. 回滚本次调用中先前已全核挂载成功的整页 */
-    while (rollback_mask != 0ULL) {
-        uint32 pg = asm_tzcnt(rollback_mask);
-        rollback_mask &= (rollback_mask - 1ULL);
-        uint64 pg_off = dir_base_off + (((uint64)pg) << PCPU_PAGE_SHIFT);
-
-        for (cpu = 0U; cpu < cpu_topo.nr_possible_cpus; cpu++) {
-            vm_unmap_range(&kernel_space, pcpu_cpu_off_to_va(cpu, pg_off),
-                           PAGE_4K_SIZE, UNMAP_FLAG_FREE_PHYS);
-        }
-    }
-}
-
+/* 将 unmap_mask 中的连续置 1 位段合并成整段 vm_unmap_range，吃满 VMM TLB 批处理 */
 static void pcpu_unpopulate_pages(uint32 dir_idx, uint64 unmap_mask) {
     uint64 dir_base_off = ((uint64)dir_idx) << PCPU_BMAP_SPAN_SHIFT;
 
@@ -197,24 +184,44 @@ static void pcpu_unpopulate_pages(uint32 dir_idx, uint64 unmap_mask) {
     }
 }
 
+static void pcpu_rollback_pages(uint32 dir_idx, uint64 rollback_mask,
+                                uint32 partial_pg, uint32 partial_cpu_end) {
+    /* 1. 回滚当前失败页上已映射的部分 CPU 副本 */
+    if (partial_cpu_end > 0U) {
+        uint64 pg_off = (((uint64)dir_idx) << PCPU_BMAP_SPAN_SHIFT) +
+                        (((uint64)partial_pg) << PCPU_PAGE_SHIFT);
+        for (uint32 cpu = 0U; cpu < partial_cpu_end; cpu++) {
+            vm_unmap_range(&kernel_space, pcpu_cpu_off_to_va(cpu, pg_off),
+                           PAGE_4K_SIZE, UNMAP_FLAG_FREE_PHYS);
+        }
+    }
+
+    /* 2. 复用整段合并解映射回滚先前已全核挂载成功的整页 */
+    if (rollback_mask != 0ULL) {
+        pcpu_unpopulate_pages(dir_idx, rollback_mask);
+    }
+}
+
 /*
  * 空页滞回回收核心函数（调用方必须持有 g_pcpu.lock）：
- * 按“高地址目录 -> 低地址目录、高地址页 -> 低地址页”逆序回收，
- * 优先排空高地址目录，同时把低地址热页留给低地址优先分配零开销复用。
+ * 从 max_active_dir - 1 向 start_dir 逆序扫描，高地址目录与高地址页优先回收。
  */
 static uint32 pcpu_reclaim_empty_pages_locked(uint32 target_empty,
                                               uint32 skip_dir,
                                               uint64 skip_pg_mask) {
     uint32 reclaimed_total = 0U;
-    uint32 search_limit    = PCPU_DIR_COUNT;
+    uint32 start_dir       = pcpu_first_dyn_dir();
+    uint32 cursor          = g_pcpu.max_active_dir;
 
-    while (g_pcpu.empty_4k_pages > target_empty && search_limit > 0U) {
-        uint32 dir_idx = bitmap_find_prev_one(g_pcpu.empty_dir_mask, search_limit);
-        if (dir_idx >= search_limit) break;
-        search_limit = dir_idx;
-
+    while (g_pcpu.empty_4k_pages > target_empty && cursor > start_dir) {
+        uint32 dir_idx = --cursor;
         pcpu_dir_entry_t *dir = &g_pcpu.dirs[dir_idx];
-        uint64 cand_mask      = dir->empty_map;
+
+        if (dir->bmap == NULL || dir->empty_map == 0ULL) {
+            continue;
+        }
+
+        uint64 cand_mask = dir->empty_map;
         if (dir_idx == skip_dir) {
             cand_mask &= (~skip_pg_mask);
         }
@@ -224,6 +231,7 @@ static uint32 pcpu_reclaim_empty_pages_locked(uint32 target_empty,
         uint64 unmap_mask = 0ULL;
         uint32 picked     = 0U;
 
+        /* 目录内按高地址页优先挑选待回收空页 */
         while (cand_mask != 0ULL && picked < need) {
             uint32 pg  = 63U - asm_lzcnt(cand_mask);
             uint64 bit = 1ULL << pg;
@@ -233,11 +241,7 @@ static uint32 pcpu_reclaim_empty_pages_locked(uint32 target_empty,
         }
 
         if (unmap_mask != 0ULL) {
-            dir->empty_map &= (~unmap_mask);
-            if (dir->empty_map == 0ULL) {
-                pcpu_mask_clear(g_pcpu.empty_dir_mask, dir_idx);
-            }
-
+            dir->empty_map        &= (~unmap_mask);
             dir->populated_map    &= (~unmap_mask);
             g_pcpu.empty_4k_pages -= picked;
             reclaimed_total       += picked;
@@ -403,9 +407,6 @@ static boolean pcpu_commit_in_dir(uint32 dir_idx, uint32 alloc_pos, uint32 need_
     if (reused_mask != 0ULL) {
         dir->empty_map        &= (~reused_mask);
         g_pcpu.empty_4k_pages -= asm_popcnt(reused_mask);
-        if (dir->empty_map == 0ULL) {
-            pcpu_mask_clear(g_pcpu.empty_dir_mask, dir_idx);
-        }
     }
 
     /* 第五步：维护目录摘要游标 */
@@ -417,7 +418,6 @@ static boolean pcpu_commit_in_dir(uint32 dir_idx, uint32 alloc_pos, uint32 need_
     if (dir->free_bits == 0U) {
         dir->first_free  = (uint16)PCPU_BMAP_BITS;
         dir->contig_hint = 0U;
-        pcpu_mask_clear(g_pcpu.avail_mask, dir_idx);
     } else {
         if (alloc_pos == (uint32)dir->first_free) {
             dir->first_free = (uint16)bitmap_find_next_zero(alloc_map,
@@ -434,15 +434,16 @@ static boolean pcpu_commit_in_dir(uint32 dir_idx, uint32 alloc_pos, uint32 need_
     return TRUE;
 }
 
+/* 第一轮：低地址优先扫描 [start_dir, max_active_dir) 内所有已激活目录 */
 static uint64 pcpu_try_active_dirs(uint32 need_bits, uint32 align_bits, boolean *out_oom) {
-    uint32 dir_idx = 0U;
+    uint32 start_dir = pcpu_first_dyn_dir();
 
-    while (dir_idx < PCPU_DIR_COUNT) {
-        dir_idx = bitmap_find_next_one(g_pcpu.avail_mask, PCPU_DIR_COUNT, dir_idx);
-        if (dir_idx >= PCPU_DIR_COUNT) break;
+    for (uint32 dir_idx = start_dir; dir_idx < g_pcpu.max_active_dir; dir_idx++) {
+        pcpu_dir_entry_t *dir = &g_pcpu.dirs[dir_idx];
+        if (dir->bmap == NULL) continue;
 
         uint32 alloc_pos = 0U;
-        if (pcpu_find_in_dir(&g_pcpu.dirs[dir_idx], need_bits, align_bits, &alloc_pos)) {
+        if (pcpu_find_in_dir(dir, need_bits, align_bits, &alloc_pos)) {
             if (!pcpu_commit_in_dir(dir_idx, alloc_pos, need_bits)) {
                 *out_oom = TRUE;
                 return 0ULL;
@@ -450,13 +451,13 @@ static uint64 pcpu_try_active_dirs(uint32 need_bits, uint32 align_bits, boolean 
             return (((uint64)dir_idx) << PCPU_BMAP_SPAN_SHIFT) +
                    (((uint64)alloc_pos) << PCPU_MIN_ALLOC_SHIFT);
         }
-        dir_idx++;
     }
     return 0ULL;
 }
 
+/* 第二轮：所有已激活目录空间不足时，寻找最低地址未激活目录（bmap == NULL）并从偏移 0 分配 */
 static uint64 pcpu_try_uninit_dir(uint32 need_bits) {
-    uint32 start_dir = g_pcpu.static_end_off >> PCPU_BMAP_SPAN_SHIFT;
+    uint32 start_dir = pcpu_first_dyn_dir();
     uint32 dir_idx   = PCPU_DIR_COUNT;
 
     for (uint32 d = start_dir; d < PCPU_DIR_COUNT; d++) {
@@ -576,7 +577,6 @@ void free_percpu(void *ptr) {
     dir->contig_hint = (dir->first_free == dir->high_water)
                            ? (uint16)(PCPU_BMAP_BITS - dir->high_water)
                            : dir->free_bits;
-    pcpu_mask_set(g_pcpu.avail_mask, dir_idx);
 
     /* 单缓存行空页检测并登记入本目录滞回缓冲 */
     uint32 pg_start         = bit_start >> PCPU_BITS_PER_PAGE_SHIFT;
@@ -593,8 +593,7 @@ void free_percpu(void *ptr) {
     }
 
     if (newly_empty_mask != 0ULL) {
-        dir->empty_map |= newly_empty_mask;
-        pcpu_mask_set(g_pcpu.empty_dir_mask, dir_idx);
+        dir->empty_map        |= newly_empty_mask;
         g_pcpu.empty_4k_pages += asm_popcnt(newly_empty_mask);
     }
 
