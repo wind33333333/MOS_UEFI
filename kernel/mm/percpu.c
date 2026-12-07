@@ -90,7 +90,7 @@ static inline boolean pcpu_page_is_empty(const uint64 *alloc_map, uint32 pg) {
 
 /* 获取动态区可参与扫描的最低目录号（自动跳过满载静态前缀目录） */
 static inline uint32 pcpu_first_dyn_dir(void) {
-    return g_pcpu.static_end_off >> PCPU_BMAP_SPAN_SHIFT;
+    return (uint32)(PCPU_STATIC_END_OFF >> PCPU_BMAP_SPAN_SHIFT);
 }
 
 static uint32 pcpu_reclaim_empty_pages_locked(uint32 target_empty,
@@ -515,9 +515,9 @@ void free_percpu(void *ptr) {
         PR_ERROR("percpu: free invalid or unaligned ptr %#lx\n", off);
         return;
     }
-    if (off < (uint64)g_pcpu.static_end_off) {
-        PR_ERROR("percpu: attempt to free static percpu var off:%#lx end_off:%#x\n",
-                 off, g_pcpu.static_end_off);
+    if (off < PCPU_STATIC_END_OFF) {
+        PR_ERROR("percpu: attempt to free static percpu var off:%#lx end_off:%#lx\n",
+                 off, PCPU_STATIC_END_OFF);
         return;
     }
 

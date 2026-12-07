@@ -26,13 +26,11 @@ boolean percpu_static_init(void) {
     asm_mem_set(&g_pcpu, 0, (uint64)sizeof(g_pcpu));
 
     /* 3. 计算静态区结束偏移与所需 4 KB 页数（static_size == 0 时保留偏移 0 的 8 B 防护位） */
-    uint64 static_end_off    = (static_size == 0ULL)
-                                   ? (uint64)PCPU_MIN_ALLOC_SIZE
-                                   : align_up(static_size, (uint64)PCPU_MIN_ALLOC_SIZE);
+    uint64 static_end_off = PCPU_STATIC_END_OFF;
     uint64 static_aligned_4k = align_up(static_end_off, PCPU_PAGE_SIZE);
     uint32 static_pages      = (uint32)(static_aligned_4k >> PCPU_PAGE_SHIFT);
 
-    g_pcpu.static_end_off = (uint32)static_end_off;
+
 
     uint32 tail_dir  = (uint32)(static_end_off >> PCPU_BMAP_SPAN_SHIFT);
     uint32 tail_bits = (uint32)((static_end_off & (uint64)PCPU_BMAP_SPAN_MASK)

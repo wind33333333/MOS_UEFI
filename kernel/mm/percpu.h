@@ -62,6 +62,14 @@
 /* 一级目录总数：128 MB / 256 KB = 512 项 */
 #define PCPU_DIR_COUNT           ((uint32)(PERCPU_WINDOW_SIZE >> PCPU_BMAP_SPAN_SHIFT)) /* 512 */
 
+/* 静态 Per-CPU 段原始字节数与 8 B 向上对齐后的结束偏移（为 0 时保留偏移 0 的 8 B 防护位） */
+#define PCPU_STATIC_SIZE ((uint64)_end_percpu_static - (uint64)_start_percpu_static)
+#define PCPU_STATIC_END_OFF \
+        ((PCPU_STATIC_SIZE == 0ULL) \
+        ? (uint64)PCPU_MIN_ALLOC_SIZE \
+        : ((PCPU_STATIC_SIZE + (uint64)PCPU_MIN_ALLOC_SIZE - 1ULL) & \
+        ~((uint64)PCPU_MIN_ALLOC_SIZE - 1ULL)))
+
 /* =========================================================================
  * 4. 核心数据结构定义（极致精简，零多余掩码，全缓存行对齐）
  * ========================================================================= */
@@ -98,7 +106,6 @@ typedef struct pcpu_dir_entry_t {
 typedef struct pcpu_mgr_t {
     uint32           lock;           /* 子系统并发自旋锁 */
     uint32           empty_4k_pages; /* 单核口径下滞回缓冲中的 4 KB 空页数 */
-    uint32           static_end_off; /* 静态区结束字节偏移（free_percpu 防误释放边界） */
     uint32           max_active_dir; /* 当前已激活目录的最大下标 + 1（收紧扫描上界） */
 
     pcpu_dir_entry_t dirs[PCPU_DIR_COUNT] __attribute__((aligned(64)));
