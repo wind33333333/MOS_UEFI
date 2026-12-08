@@ -113,7 +113,7 @@ task_t *user_task;
 
 // PERCPU_FIRST cpu_control_block_t ccb = {0};
 // PERCPU uint8 xxx[248*1024];
-PERCPU uint8 yyy[256*1024-64];
+PERCPU uint8 yyy[256*1024];
 
 void kernel_init(void) {
     asm_mem_set(_start_bss,0x0,_end_bss-_start_bss);    //初始化bss段
@@ -133,9 +133,16 @@ void kernel_init(void) {
     buddy_free_pages(p);
     page_t *p1 = buddy_alloc_pages(0);
 
-    uint64* per_c = alloc_percpu(uint64);
+    uint64* per_x1 = alloc_percpu(uint64);
+    uint64* per_x2 = alloc_percpu(uint64);
+    uint64* per_x3 = alloc_percpu(uint64);
+    uint64* per_x4 = alloc_percpu(uint64);
+    uint64* per_x5 = alloc_percpu(uint64);
+    uint64* per_x6 = alloc_percpu(uint64);
 
-    free_percpu(per_c);
+    free_percpu(per_x2);
+    free_percpu(per_x4);
+    free_percpu(per_x5);
 
     uint64* per_c1 = alloc_percpu_align(4096,0);
     uint64* per_c2 = alloc_percpu_align(4096,0);
@@ -172,11 +179,17 @@ void kernel_init(void) {
     uint64* per_c33 = alloc_percpu_align(32*1024,0);
     uint64* per_c34 = alloc_percpu_align(32*1024,0);
     uint64* per_c35 = alloc_percpu_align(32*1024,0);
-    uint64* per_c36 = alloc_percpu_align(32*1024,0);
-    uint64* per_c37 = alloc_percpu_align(4096,0);
-    uint64* per_c38 = alloc_percpu_align(4096,0);
-    uint64* per_c39 = alloc_percpu_align(4096,0);
-    uint64* per_c40 = alloc_percpu_align(4096,0);
+    uint64* per_c36 = alloc_percpu_align(31*1024,0);
+    // uint64* per_c37 = alloc_percpu_align(4096,0);
+    // uint64* per_c38 = alloc_percpu_align(4096,0);
+    // uint64* per_c39 = alloc_percpu_align(4096,0);
+    // uint64* per_c40 = alloc_percpu_align(4096,0);
+
+    uint64* per_c37 = alloc_percpu_align(256,0);
+    uint64* per_c38 = alloc_percpu_align(256,0);
+    uint64* per_c39 = alloc_percpu_align(256,0);
+    free_percpu(per_c38);
+    uint64* per_c40 = alloc_percpu_align(512,0);
 
 
     free_percpu(per_c1);
