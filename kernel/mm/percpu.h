@@ -183,7 +183,7 @@ static inline uint64 pcpu_cpu_off_to_va(uint32 cpu_id, uint64 offset) {
  * ========================================================================= */
 
 boolean pcpu_activate_dir(uint32 dir_idx);
-boolean pcpu_populate_range(uint32 dir_idx, uint32 pg_start, uint32 pg_end, boolean is_static);
+boolean pcpu_populate_range(uint32 dir_idx, uint32 pg_start, uint32 pg_end);
 
 /* =========================================================================
  * 7. 对外生命周期、动态分配与内存收缩接口

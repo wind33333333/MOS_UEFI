@@ -24,7 +24,7 @@ boolean percpu_static_init(void) {
 
     /* 1. 挂载被静态区 100% 占满的前置目录 [0, STATIC_TAIL_DIR)（无需挂载位图页） */
     for (d = 0U; d < STATIC_TAIL_DIR; d++) {
-        if (!pcpu_populate_range(d, 0U, PCPU_PAGES_PER_DIR - 1U, TRUE)) {
+        if (!pcpu_populate_range(d, 0U, PCPU_PAGES_PER_DIR - 1U)) {
             PR_ERROR("percpu: failed to populate full static dir %u\n", d);
             return FALSE;
         }
@@ -36,7 +36,7 @@ boolean percpu_static_init(void) {
             PR_ERROR("percpu: failed to activate static tail dir %u\n", STATIC_TAIL_DIR);
             return FALSE;
         }
-        if (!pcpu_populate_range(STATIC_TAIL_DIR, 0U, STATIC_TAIL_LAST_PG, TRUE)) {
+        if (!pcpu_populate_range(STATIC_TAIL_DIR, 0U, STATIC_TAIL_LAST_PG)) {
             PR_ERROR("percpu: failed to populate static tail dir %u\n", STATIC_TAIL_DIR);
             return FALSE;
         }

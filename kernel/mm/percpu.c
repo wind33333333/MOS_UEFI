@@ -265,7 +265,7 @@ static uint32 pcpu_reclaim_empty_pages_locked(uint32 target_empty,
  *   is_static = TRUE  : 启动期静态页整页清零，不做滞回自救；
  *   is_static = FALSE : 动态页仅在提交时对目标对象精确清零，遇 OOM 自动排空滞回缓冲重试 1 次。
  */
-boolean pcpu_populate_range(uint32 dir_idx, uint32 pg_start, uint32 pg_end, boolean is_static) {
+boolean pcpu_populate_range(uint32 dir_idx, uint32 pg_start, uint32 pg_end) {
     pcpu_dir_entry_t *dir = &g_pcpu.dirs[dir_idx];
     uint32  cnt           = (pg_end - pg_start) + 1U;
     uint64  range_mask    = (cnt >= 64U) ? (~0ULL) : (((1ULL << cnt) - 1ULL) << pg_start);
@@ -292,10 +292,6 @@ boolean pcpu_populate_range(uint32 dir_idx, uint32 pg_start, uint32 pg_end, bool
                     pcpu_rollback_pages(dir_idx, newly_pop_mask, pg, cpu);
                     failed = TRUE;
                     break;
-                }
-
-                if (is_static) {
-                    asm_mem_set(pa_to_va(phys), 0, PCPU_PAGE_SIZE);
                 }
 
                 uint64 vaddr = pcpu_cpu_off_to_va(cpu, pg_off);
@@ -482,14 +478,9 @@ static uint64 pcpu_try_uninit_dir(uint32 need_bits) {
  * ========================================================================= */
 
 void *alloc_percpu_align(uint64 size, uint64 align) {
-    if (size == 0ULL) return NULL;
-
-    if (align == 0ULL) align = (uint64)PCPU_MIN_ALLOC_SIZE;
-    if ((align & (align - 1ULL)) != 0ULL || align > (uint64)PCPU_MAX_ALLOC_ALIGN) return NULL;
-    if (align < (uint64)PCPU_MIN_ALLOC_SIZE) align = (uint64)PCPU_MIN_ALLOC_SIZE;
-
-    uint64 size_aligned = align_up(size, (uint64)PCPU_MIN_ALLOC_SIZE);
-    if (size_aligned > (uint64)PCPU_MAX_ALLOC_SIZE) return NULL;
+    if (align < PCPU_MIN_ALLOC_SIZE) align = PCPU_MIN_ALLOC_SIZE;
+    uint64 size_aligned = align_up(size, PCPU_MIN_ALLOC_SIZE);
+    if (size_aligned == 0ULL || size_aligned > PCPU_MAX_ALLOC_SIZE || (align & (align - 1ULL)) != 0ULL || align > PCPU_MAX_ALLOC_ALIGN) return NULL;
 
     uint32  need_bits  = (uint32)(size_aligned >> PCPU_MIN_ALLOC_SHIFT);
     uint32  align_bits = (uint32)(align >> PCPU_MIN_ALLOC_SHIFT);
