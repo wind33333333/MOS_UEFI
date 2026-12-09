@@ -457,44 +457,56 @@ static boolean pcpu_commit_in_dir(uint32 dir_idx, uint32 alloc_pos, uint32 need_
     return TRUE;
 }
 
-/* 第一轮：低地址优先扫描 [start_dir, max_active_dir) 内所有已激活目录 */
-static uint64 pcpu_try_active_dirs(uint32 need_bits, uint32 align_bits, boolean *out_oom) {
-    for (uint32 dir_idx = PCPU_FIRST_DYN_DIR; dir_idx < g_pcpu.max_active_dir; dir_idx++) {
+
+/* 优先扫描已激活目录；全部空间不足时，自动激活最低地址的未激活目录并从偏移 0 分配 */
+static uint64 pcpu_try_alloc_dir(uint32 need_bits, uint32 align_bits) {
+    uint32 first_uninit = PCPU_DIR_COUNT;
+    uint32 start_dir    = PCPU_FIRST_DYN_DIR;
+
+    /* 第一阶段：低地址优先扫描 [start_dir, max_active_dir) 内所有已激活目录 */
+    for (uint32 dir_idx = start_dir; dir_idx < g_pcpu.max_active_dir; dir_idx++) {
         pcpu_dir_entry_t *dir = &g_pcpu.dirs[dir_idx];
-        if (dir->bmap == NULL) continue;
+
+        /* 遇到已回收的空洞目录先不激活，仅记录最低地址空洞留作兜底 */
+        if (dir->bmap == NULL) {
+            if (first_uninit == PCPU_DIR_COUNT) first_uninit = dir_idx;
+            continue;
+        }
 
         uint32 alloc_pos = 0U;
         if (pcpu_find_in_dir(dir, need_bits, align_bits, &alloc_pos)) {
+            /* 提交失败说明物理内存耗尽（OOM），直接返回，不再尝试激活新目录 */
             if (!pcpu_commit_in_dir(dir_idx, alloc_pos, need_bits)) {
-                *out_oom = TRUE;
                 return 0ULL;
             }
             return (((uint64)dir_idx) << PCPU_BMAP_SPAN_SHIFT) +
                    (((uint64)alloc_pos) << PCPU_MIN_ALLOC_SHIFT);
         }
     }
-    return 0ULL;
-}
 
-/* 第二轮：所有已激活目录空间不足时，寻找最低地址未激活目录（bmap == NULL）并从偏移 0 分配 */
-static uint64 pcpu_try_uninit_dir(uint32 need_bits) {
-    uint32 dir_idx   = PCPU_DIR_COUNT;
-    for (uint32 d = PCPU_FIRST_DYN_DIR; d < PCPU_DIR_COUNT; d++) {
-        if (g_pcpu.dirs[d].bmap == NULL) {
-            dir_idx = d;
-            break;
-        }
+    /* 第二阶段：所有已激活目录均无足够空间，确定最低地址未激活目录
+     * 若前面没遇到空洞，则直接取 max(max_active_dir, start_dir)：
+     *   - 常规情况：max_active_dir 之后必然全是未激活目录，O(1) 命中，省去二次循环；
+     *   - 边界情况：静态区恰好填满整数个 256 KB 目录时 max_active_dir == 0 < start_dir，
+     *     取 start_dir 防止误把静态满目录当成未激活目录。
+     */
+    if (first_uninit == PCPU_DIR_COUNT) {
+        first_uninit = (g_pcpu.max_active_dir > start_dir)
+                       ? g_pcpu.max_active_dir
+                       : start_dir;
     }
-    if (dir_idx >= PCPU_DIR_COUNT) return 0ULL;
+    if (first_uninit >= PCPU_DIR_COUNT) return 0ULL;
 
-    if (!pcpu_activate_dir(dir_idx)) return 0ULL;
+    /* 激活新目录（目录首地址按 256 KB 对齐，天然满足 <= 32 KB 的任意对齐要求，直接从位 0 分配） */
+    if (!pcpu_activate_dir(first_uninit)) return 0ULL;
 
-    if (!pcpu_commit_in_dir(dir_idx, 0U, need_bits)) {
-        pcpu_deactivate_dir(dir_idx);
+    if (!pcpu_commit_in_dir(first_uninit, 0U, need_bits)) {
+        pcpu_deactivate_dir(first_uninit);
         return 0ULL;
     }
-    return ((uint64)dir_idx) << PCPU_BMAP_SPAN_SHIFT;
+    return ((uint64)first_uninit) << PCPU_BMAP_SPAN_SHIFT;
 }
+
 
 /* =========================================================================
  * 5. 对外动态分配、释放与主动收缩接口
@@ -508,14 +520,10 @@ void *alloc_percpu_align(uint64 size, uint64 align) {
     uint32  need_bits  = (uint32)(size_aligned >> PCPU_MIN_ALLOC_SHIFT);
     uint32  align_bits = (uint32)(align >> PCPU_MIN_ALLOC_SHIFT);
     uint64  result_off = 0ULL;
-    boolean oom        = FALSE;
 
     spin_lock(&g_pcpu.lock);
 
-    result_off = pcpu_try_active_dirs(need_bits, align_bits, &oom);
-    if (result_off == 0ULL && !oom) {
-        result_off = pcpu_try_uninit_dir(need_bits);
-    }
+    result_off = pcpu_try_alloc_dir(need_bits, align_bits);
 
     spin_unlock(&g_pcpu.lock);
     return (void *)result_off;
