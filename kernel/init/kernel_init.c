@@ -128,110 +128,14 @@ void kernel_init(void) {
     kpage_table_init();                                         //初始化正式内核页表
     percpu_static_init();                                       //percpu静态区初始化
     buddy_system_init();                                        //初始化伙伴系统
-    page_t *p = buddy_alloc_pages(0);
-    uint64 *i = pa_to_va(page_to_pa(p));
-    buddy_free_pages(p);
-    page_t *p1 = buddy_alloc_pages(0);
 
-    uint64* per_x1 = alloc_percpu(uint64);
-    uint64* per_x2 = alloc_percpu(uint64);
-    uint64* per_x3 = alloc_percpu(uint64);
-    uint64* per_x4 = alloc_percpu(uint64);
-    uint64* per_x5 = alloc_percpu(uint64);
-    uint64* per_x6 = alloc_percpu(uint64);
+    uint64 *per_x1 = alloc_percpu_align(64,64);
+    uint64 *per_x2 = alloc_percpu_align(64,64);
+    uint64 *per_x3 = alloc_percpu_align(64,64);
 
     free_percpu(per_x2);
-    free_percpu(per_x4);
-    free_percpu(per_x5);
 
-    uint64* per_c1 = alloc_percpu_align(4096,0);
-    uint64* per_c2 = alloc_percpu_align(4096,0);
-    uint64* per_c3 = alloc_percpu_align(4096,0);
-    uint64* per_c4 = alloc_percpu_align(4096,0);
-    uint64* per_c5 = alloc_percpu_align(4096,0);
-    uint64* per_c6 = alloc_percpu_align(4096,0);
-    uint64* per_c7 = alloc_percpu_align(4096,0);
-    uint64* per_c8 = alloc_percpu_align(4096,0);
-    uint64* per_c9 = alloc_percpu_align(4096,0);
-    uint64* per_c10 = alloc_percpu_align(4096,0);
-    uint64* per_c11 = alloc_percpu_align(4096,0);
-    uint64* per_c12 = alloc_percpu_align(4096,0);
-    uint64* per_c13 = alloc_percpu_align(4096,0);
-    uint64* per_c14 = alloc_percpu_align(4096,0);
-    uint64* per_c15 = alloc_percpu_align(4096,0);
-    uint64* per_c16 = alloc_percpu_align(4096,0);
-    uint64* per_c17 = alloc_percpu_align(4096,0);
-    uint64* per_c18 = alloc_percpu_align(4096,0);
-    uint64* per_c19 = alloc_percpu_align(4096,0);
-    uint64* per_c20 = alloc_percpu_align(4096,0);
-    uint64* per_c21 = alloc_percpu_align(4096,0);
-    uint64* per_c22 = alloc_percpu_align(4096,0);
-    uint64* per_c23 = alloc_percpu_align(4096,0);
-    uint64* per_c24 = alloc_percpu_align(4096,0);
-    uint64* per_c25 = alloc_percpu_align(4096,0);
-    uint64* per_c26 = alloc_percpu_align(4096,0);
-    uint64* per_c27 = alloc_percpu_align(4096,0);
-    uint64* per_c28 = alloc_percpu_align(4096,0);
-    uint64* per_c29 = alloc_percpu_align(4096,0);
-    uint64* per_c30 = alloc_percpu_align(4096,0);
-    uint64* per_c31 = alloc_percpu_align(4096,0);
-    uint64* per_c32 = alloc_percpu_align(4096,0);
-    uint64* per_c33 = alloc_percpu_align(32*1024,0);
-    uint64* per_c34 = alloc_percpu_align(32*1024,0);
-    uint64* per_c35 = alloc_percpu_align(32*1024,0);
-    uint64* per_c36 = alloc_percpu_align(31*1024,0);
-    // uint64* per_c37 = alloc_percpu_align(4096,0);
-    // uint64* per_c38 = alloc_percpu_align(4096,0);
-    // uint64* per_c39 = alloc_percpu_align(4096,0);
-    // uint64* per_c40 = alloc_percpu_align(4096,0);
-
-    uint64* per_c37 = alloc_percpu_align(256,0);
-    uint64* per_c38 = alloc_percpu_align(256,0);
-    uint64* per_c39 = alloc_percpu_align(256,0);
-    free_percpu(per_c38);
-    uint64* per_c40 = alloc_percpu_align(512,0);
-
-
-    free_percpu(per_c1);
-    //free_percpu(per_c2);
-    free_percpu(per_c3);
-    //free_percpu(per_c4);
-    //free_percpu(per_c5);
-    free_percpu(per_c6);
-    free_percpu(per_c7);
-    free_percpu(per_c8);
-    free_percpu(per_c9);
-    free_percpu(per_c10);
-    free_percpu(per_c11);
-    free_percpu(per_c12);
-    free_percpu(per_c13);
-    free_percpu(per_c14);
-    free_percpu(per_c15);
-    free_percpu(per_c16);
-    free_percpu(per_c17);
-    free_percpu(per_c18);
-    free_percpu(per_c19);
-    free_percpu(per_c20);
-    free_percpu(per_c21);
-    free_percpu(per_c22);
-    free_percpu(per_c23);
-    free_percpu(per_c24);
-    free_percpu(per_c25);
-    free_percpu(per_c26);
-    free_percpu(per_c27);
-    free_percpu(per_c28);
-    free_percpu(per_c29);
-    free_percpu(per_c30);
-    free_percpu(per_c31);
-    //free_percpu(per_c32);
-    // free_percpu(per_c33);
-    // free_percpu(per_c34);
-    // free_percpu(per_c35);
-    // free_percpu(per_c36);
-    free_percpu(per_c37);
-    free_percpu(per_c38);
-    free_percpu(per_c39);
-    free_percpu(per_c40);
+    per_x2 = alloc_percpu_align(64,64);
 
     while (1);
 
