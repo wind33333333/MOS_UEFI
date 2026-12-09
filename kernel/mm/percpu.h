@@ -32,9 +32,6 @@
 #define PCPU_MAX_ALLOC_SIZE     (32U * 1024U)
 #define PCPU_MAX_ALLOC_ALIGN    (32U * 1024U)
 
-/* Per-CPU 数据页统一页表属性（纯 4 KB 不可执行内核读写页） */
-#define PCPU_PAGE_FLAGS         (PAGE_KERNEL_DATA_RW | SW_FLAG_MAX_4K)
-
 /* 空页滞回缓冲高低水位（单核口径 4 KB 页数） */
 #define PCPU_EMPTY_PAGES_LOW    4U
 #define PCPU_EMPTY_PAGES_HIGH   16U

@@ -7,6 +7,10 @@
  * ========================================================================= */
 pcpu_mgr_t g_pcpu;
 
+/* 动态区可参与扫描的最低目录号*/
+# define PCPU_FIRST_DYN_DIR (PCPU_STATIC_END_OFF >> PCPU_BMAP_SPAN_SHIFT)
+
+
 /* 为指定逻辑 CPU 核心写入 IA32_GS_BASE（兼容后续 AP 上线与热插拔） */
 void alloc_percpu_setup_cpu_gs(uint32 cpu_id) {
     if (cpu_id >= cpu_topo.nr_possible_cpus) {
@@ -24,20 +28,52 @@ void alloc_percpu_setup_cpu_gs(uint32 cpu_id) {
  * 1. 位图检索原语（64 位字级快速跳过，杜绝未定义移位）
  * ========================================================================= */
 
+/**
+ * @brief 在位图区间 [start, total_bits) 内查找下一个值为 0（空闲）的位下标
+ *
+ * 算法原理：
+ *   以 64 位（uint64）为单位整字扫描，通过按位取反将“找 0”转化为“找 1”，
+ *   结合硬件指令 asm_tzcnt 实现单指令定位，避免低效的逐位遍历。
+ *
+ * @param map        位图数组基址（按 uint64 组织）
+ * @param total_bits 位图总有效位数
+ * @param start      起始查找位下标（包含）
+ * @return uint32    找到则返回对应位下标；若区间内全为 1（无空闲位）则返回 total_bits
+ */
 static uint32 bitmap_find_next_zero(const uint64 *map, uint32 total_bits, uint32 start) {
-    if (start >= total_bits) return total_bits;
+    /* 1. 边界保护：起始位置已越界，直接返回 total_bits 表示未找到 */
+    if (start >= total_bits) {
+        return total_bits;
+    }
 
-    uint32 w           = start >> 6;
-    uint32 bit         = start & 63U;
-    uint32 total_words = (total_bits + 63U) >> 6;
-    uint64 inv         = (~map[w]) & (~0ULL << bit);
+    /* 2. 坐标拆分：将线性位下标转换为“第 w 个 64 位字 + 字内偏移 bit (0..63)” */
+    uint32 w           = start >> 6;              /* start / 64 */
+    uint32 bit         = start & 63U;             /* start % 64 */
+    uint32 total_words = (total_bits + 63U) >> 6; /* 向上取整计算位图总 uint64 字数 */
 
+    /*
+     * 3. 构造首字搜索掩码：
+     *    - (~map[w])        : 按位取反，使原位图中的 0（空闲位）变为 1，1（已占）变为 0；
+     *    - (~0ULL << bit)   : 屏蔽 [0, bit - 1] 低位（保留 [bit, 63]），忽略 start 之前的位；
+     *      注：bit 恒在 [0, 63] 内，绝不会触发 64 位移位未定义行为。
+     */
+    uint64 inv = (~map[w]) & (~0ULL << bit);
+
+    /* 4. 整字快进：若当前字从 bit 起全满（取反后为 0），直接跳过整整 64 位继续查下一个字 */
     while (inv == 0ULL) {
         w++;
-        if (w >= total_words) return total_bits;
+        if (w >= total_words) {
+            return total_bits; /* 全部字均已扫描完毕且无空闲位 */
+        }
+        /* 后续完整字无需屏蔽低位，直接整字取反 */
         inv = ~map[w];
     }
 
+    /*
+     * 5. 硬件指令精确定位并防尾字越界：
+     *    - asm_tzcnt(inv) 统计最低位 1 之前的 0 个数，即原字中首个 0 位的字内下标；
+     *    - 若 total_bits 非 64 整数倍，末尾 uint64 高位可能存在填充 0，需截断为 total_bits。
+     */
     uint32 res = (w << 6) + asm_tzcnt(inv);
     return (res < total_bits) ? res : total_bits;
 }
@@ -88,10 +124,6 @@ static inline boolean pcpu_page_is_empty(const uint64 *alloc_map, uint32 pg) {
     return (acc == 0ULL) ? TRUE : FALSE;
 }
 
-/* 获取动态区可参与扫描的最低目录号（自动跳过满载静态前缀目录） */
-static inline uint32 pcpu_first_dyn_dir(void) {
-    return (uint32)(PCPU_STATIC_END_OFF >> PCPU_BMAP_SPAN_SHIFT);
-}
 
 static uint32 pcpu_reclaim_empty_pages_locked(uint32 target_empty,
                                               uint32 skip_dir,
@@ -149,7 +181,7 @@ static void pcpu_deactivate_dir(uint32 dir_idx) {
 
     /* 若卸载的是最高活跃目录，向左精确回退 max_active_dir 保持扫描区间紧凑 */
     if (dir_idx + 1U == g_pcpu.max_active_dir) {
-        uint32 start_dir = pcpu_first_dyn_dir();
+        uint32 start_dir = PCPU_FIRST_DYN_DIR;
         uint32 limit     = dir_idx;
         while (limit > start_dir && g_pcpu.dirs[limit - 1U].bmap == NULL) {
             limit--;
@@ -210,7 +242,7 @@ static uint32 pcpu_reclaim_empty_pages_locked(uint32 target_empty,
                                               uint32 skip_dir,
                                               uint64 skip_pg_mask) {
     uint32 reclaimed_total = 0U;
-    uint32 start_dir       = pcpu_first_dyn_dir();
+    uint32 start_dir       = PCPU_FIRST_DYN_DIR;
     uint32 cursor          = g_pcpu.max_active_dir;
 
     while (g_pcpu.empty_4k_pages > target_empty && cursor > start_dir) {
@@ -262,8 +294,6 @@ static uint32 pcpu_reclaim_empty_pages_locked(uint32 target_empty,
 
 /*
  * 统一 4 KB 页按需 NUMA 挂载引擎（静态区初始化与运行期动态分配共用）：
- *   is_static = TRUE  : 启动期静态页整页清零，不做滞回自救；
- *   is_static = FALSE : 动态页仅在提交时对目标对象精确清零，遇 OOM 自动排空滞回缓冲重试 1 次。
  */
 boolean pcpu_populate_range(uint32 dir_idx, uint32 pg_start, uint32 pg_end) {
     pcpu_dir_entry_t *dir = &g_pcpu.dirs[dir_idx];
@@ -295,7 +325,7 @@ boolean pcpu_populate_range(uint32 dir_idx, uint32 pg_start, uint32 pg_end) {
                 }
 
                 uint64 vaddr = pcpu_cpu_off_to_va(cpu, pg_off);
-                if (vm_map_range(&kernel_space, vaddr, phys, PAGE_4K_SIZE, PCPU_PAGE_FLAGS) != VM_SUCCESS) {
+                if (vm_map_range(&kernel_space, vaddr, phys, PAGE_4K_SIZE, PAGE_KERNEL_DATA_RW | SW_FLAG_MAX_4K) != VM_SUCCESS) {
                     pmm_free(phys, 0);
                     pcpu_rollback_pages(dir_idx, newly_pop_mask, pg, cpu);
                     failed = TRUE;
@@ -312,7 +342,7 @@ boolean pcpu_populate_range(uint32 dir_idx, uint32 pg_start, uint32 pg_end) {
             return TRUE;
         }
 
-        if (is_static || retried || g_pcpu.empty_4k_pages == 0U) {
+        if (retried || g_pcpu.empty_4k_pages == 0U) {
             return FALSE;
         }
         retried = TRUE;
@@ -326,10 +356,7 @@ boolean pcpu_populate_range(uint32 dir_idx, uint32 pg_start, uint32 pg_end) {
  * 4. 单目录内搜索与提交分配逻辑
  * ========================================================================= */
 
-static boolean pcpu_find_in_dir(pcpu_dir_entry_t *dir,
-                                uint32 need_bits,
-                                uint32 align_bits,
-                                uint32 *out_pos) {
+static boolean pcpu_find_in_dir(pcpu_dir_entry_t *dir,uint32 need_bits,uint32 align_bits,uint32 *out_pos) {
     if ((uint32)dir->free_bits < need_bits || (uint32)dir->contig_hint < need_bits) {
         return FALSE;
     }
@@ -380,7 +407,7 @@ static boolean pcpu_commit_in_dir(uint32 dir_idx, uint32 alloc_pos, uint32 need_
     uint32 pg_end       = end_bit_incl >> PCPU_BITS_PER_PAGE_SHIFT;
 
     /* 第一步：确保跨及的 4 KB 页已全核挂载（命中滞回空页直接零开销复用） */
-    if (!pcpu_populate_range(dir_idx, pg_start, pg_end, FALSE)) {
+    if (!pcpu_populate_range(dir_idx, pg_start, pg_end)) {
         return FALSE;
     }
 
@@ -432,9 +459,7 @@ static boolean pcpu_commit_in_dir(uint32 dir_idx, uint32 alloc_pos, uint32 need_
 
 /* 第一轮：低地址优先扫描 [start_dir, max_active_dir) 内所有已激活目录 */
 static uint64 pcpu_try_active_dirs(uint32 need_bits, uint32 align_bits, boolean *out_oom) {
-    uint32 start_dir = pcpu_first_dyn_dir();
-
-    for (uint32 dir_idx = start_dir; dir_idx < g_pcpu.max_active_dir; dir_idx++) {
+    for (uint32 dir_idx = PCPU_FIRST_DYN_DIR; dir_idx < g_pcpu.max_active_dir; dir_idx++) {
         pcpu_dir_entry_t *dir = &g_pcpu.dirs[dir_idx];
         if (dir->bmap == NULL) continue;
 
@@ -453,10 +478,8 @@ static uint64 pcpu_try_active_dirs(uint32 need_bits, uint32 align_bits, boolean 
 
 /* 第二轮：所有已激活目录空间不足时，寻找最低地址未激活目录（bmap == NULL）并从偏移 0 分配 */
 static uint64 pcpu_try_uninit_dir(uint32 need_bits) {
-    uint32 start_dir = pcpu_first_dyn_dir();
     uint32 dir_idx   = PCPU_DIR_COUNT;
-
-    for (uint32 d = start_dir; d < PCPU_DIR_COUNT; d++) {
+    for (uint32 d = PCPU_FIRST_DYN_DIR; d < PCPU_DIR_COUNT; d++) {
         if (g_pcpu.dirs[d].bmap == NULL) {
             dir_idx = d;
             break;

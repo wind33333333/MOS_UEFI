@@ -113,7 +113,7 @@ task_t *user_task;
 
 // PERCPU_FIRST cpu_control_block_t ccb = {0};
 // PERCPU uint8 xxx[248*1024];
-PERCPU uint8 yyy[256*1024];
+PERCPU uint8 yyy[256*1024 - 64];
 
 void kernel_init(void) {
     asm_mem_set(_start_bss,0x0,_end_bss-_start_bss);    //初始化bss段
