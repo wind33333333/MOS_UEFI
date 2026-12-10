@@ -395,9 +395,7 @@ static uint32 pcpu_reclaim_empty_pages_locked(uint32 target_empty,
             pcpu_unpopulate_pages(dir_idx, unmap_mask);
 
             /* 2. 非保护目录若已完全空置且无任何已映射页，立即懒卸载双位图页 */
-            if (dir_idx != skip_dir &&
-                (uint32)dir->free_bits == PCPU_BMAP_BITS &&
-                dir->populated_map == 0ULL) {
+            if (dir_idx != skip_dir && (uint32)dir->free_bits == PCPU_BMAP_BITS && dir->populated_map == 0ULL) {
                 pcpu_deactivate_dir(dir_idx);
             }
         }
