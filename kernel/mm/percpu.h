@@ -3,21 +3,6 @@
 #include "../x64/cpu.h"
 #include "vmm.h"
 
-/* =========================================================================
- * 1. 静态 Per-CPU 变量段属性修饰宏
- *    编译器将带有这些属性的全局变量收集到独立的模板段（.percpu*），
- *    链接脚本按 .percpu_first -> .percpu -> .percpu_aligned 顺序拼接，
- *    引导阶段 percpu_static_init() 将模板段完整拷贝至每个 CPU 的私有窗口头部。
- * ========================================================================= */
-
-/** 置顶静态变量：强制锁死在每核 Per-CPU 窗口偏移 0，专用于 cpu_control_block_t（含自引用指针） */
-#define PERCPU_FIRST            __attribute__((section(".percpu_first")))
-
-/** 常规静态 Per-CPU 变量：同时支持变量定义与 extern 声明 */
-#define PERCPU                  __attribute__((section(".percpu")))
-
-/** 指定字节对齐的静态 Per-CPU 变量：常用于 64 B 缓存行对齐以消除伪共享 */
-#define PERCPU_ALIGNED(align)   __attribute__((section(".percpu_aligned"), aligned(align)))
 
 /* =========================================================================
  * 2. 核心架构常量与空页滞回缓冲水位
@@ -250,6 +235,164 @@ extern pcpu_mgr_t g_pcpu;
 static inline uint64 pcpu_cpu_off_to_va(uint32 cpu_id, uint64 offset) {
     return vm_layout.percpu_vaddr_start + (((uint64)cpu_id) << PERCPU_WINDOW_SHIFT) + offset;
 }
+
+
+/* =========================================================================
+ * 1. 静态 Per-CPU 变量段属性修饰宏
+ *    编译器将带有这些属性的全局变量收集到独立的模板段（.percpu*），
+ *    链接脚本按 .percpu_first -> .percpu -> .percpu_aligned 顺序拼接，
+ *    引导阶段 percpu_static_init() 将模板段完整拷贝至每个 CPU 的私有窗口头部。
+ * ========================================================================= */
+
+/** 置顶静态变量：强制锁死在每核 Per-CPU 窗口偏移 0，专用于 cpu_control_block_t（含自引用指针） */
+#define PERCPU_FIRST            __attribute__((section(".percpu_first")))
+
+/** 常规静态 Per-CPU 变量：同时支持变量定义与 extern 声明 */
+#define PERCPU                  __attribute__((section(".percpu")))
+
+/** 指定字节对齐的静态 Per-CPU 变量：常用于 64 B 缓存行对齐以消除伪共享 */
+#define PERCPU_ALIGNED(align)   __attribute__((section(".percpu_aligned"), aligned(align)))
+
+
+
+/* =========================================================================
+ * 8. 通用 Per-CPU 变量访问宏（统一兼容静态 &var 与动态 alloc_percpu 指针）
+ *    前提：链接脚本中 .percpu* 为 0 基址（_start_percpu_static == 0）；
+ *          若为高地址 VMA，对静态变量套一层 PCPU_STATIC_PTR(var) 即可。
+ * ========================================================================= */
+
+/* -------------------------------------------------------------------------
+ * 8.1 地址换算层：支持任意类型（结构体、数组、自旋锁等）
+ *     注意：使用 this_cpu_ptr() 拿到裸指针期间需保证当前执行流不会跨核迁移
+ * ------------------------------------------------------------------------- */
+
+/**
+ * @brief 读取当前 CPU 的 Per-CPU 窗口基址（单指令读偏移 0 处的 THIS_CCB->self）
+ *        避免昂贵的 rdmsr(GS_BASE_MSR) 串行化开销。
+ */
+static inline uint64 pcpu_this_base(void) {
+    uint64 base;
+    __asm__ __volatile__("movq %%gs:0, %0" : "=r"(base));
+    return base;
+}
+
+/** 获取当前 CPU 上对应 Per-CPU 对象的真实内核虚拟指针（ptr 可为 &static_var 或 dyn_ptr） */
+#define this_cpu_ptr(ptr) \
+    ((__typeof__(ptr))(pcpu_this_base() + (uint64)(ptr)))
+
+/** 获取指定逻辑核 cpu 上对应 Per-CPU 对象的真实内核虚拟指针（跨核访问） */
+#define per_cpu_ptr(ptr, cpu) \
+    ((__typeof__(ptr))pcpu_cpu_off_to_va((cpu), (uint64)(ptr)))
+
+/** 静态 Per-CPU 变量便捷解引用宏（省去手动取地址与解引用） */
+#define this_cpu_var(var)       (*this_cpu_ptr(&(var)))
+#define per_cpu_var(var, cpu)   (*per_cpu_ptr(&(var), (cpu)))
+
+/* -------------------------------------------------------------------------
+ * 8.2 单指令 %gs 标量读写层：支持 1 / 2 / 4 / 8 字节整型与指针
+ *     - 单条 mov %gs:(%reg) 对本核中断天然原子，无需关中断/关抢占；
+ *     - 使用 union 做位宽分发，彻底消除 -Wint-to-pointer-cast 编译告警。
+ * ------------------------------------------------------------------------- */
+
+/** 单指令读取当前 CPU 的 1/2/4/8 B Per-CPU 标量值 */
+#define this_cpu_read(ptr) ({                                                   \
+    union {                                                                     \
+        __typeof__(*(ptr)) val;                                                 \
+        uint8  u8;                                                              \
+        uint16 u16;                                                             \
+        uint32 u32;                                                             \
+        uint64 u64;                                                             \
+    } __u;                                                                      \
+    uint64 __off = (uint64)(ptr);                                               \
+    switch (sizeof(*(ptr))) {                                                   \
+    case 1:                                                                     \
+        __asm__ __volatile__("movb %%gs:(%1), %0"                               \
+                             : "=q"(__u.u8) : "r"(__off) : "memory");           \
+        break;                                                                  \
+    case 2:                                                                     \
+        __asm__ __volatile__("movw %%gs:(%1), %0"                               \
+                             : "=r"(__u.u16) : "r"(__off) : "memory");          \
+        break;                                                                  \
+    case 4:                                                                     \
+        __asm__ __volatile__("movl %%gs:(%1), %0"                               \
+                             : "=r"(__u.u32) : "r"(__off) : "memory");          \
+        break;                                                                  \
+    case 8:                                                                     \
+        __asm__ __volatile__("movq %%gs:(%1), %0"                               \
+                             : "=r"(__u.u64) : "r"(__off) : "memory");          \
+        break;                                                                  \
+    default:                                                                    \
+        __builtin_trap();                                                       \
+    }                                                                           \
+    __u.val;                                                                    \
+})
+
+/** 单指令写入当前 CPU 的 1/2/4/8 B Per-CPU 标量值 */
+#define this_cpu_write(ptr, value) do {                                         \
+    union {                                                                     \
+        __typeof__(*(ptr)) val;                                                 \
+        uint8  u8;                                                              \
+        uint16 u16;                                                             \
+        uint32 u32;                                                             \
+        uint64 u64;                                                             \
+    } __u = { .val = (value) };                                                 \
+    uint64 __off = (uint64)(ptr);                                               \
+    switch (sizeof(*(ptr))) {                                                   \
+    case 1:                                                                     \
+        __asm__ __volatile__("movb %0, %%gs:(%1)"                               \
+                             :: "q"(__u.u8), "r"(__off) : "memory");            \
+        break;                                                                  \
+    case 2:                                                                     \
+        __asm__ __volatile__("movw %0, %%gs:(%1)"                               \
+                             :: "r"(__u.u16), "r"(__off) : "memory");           \
+        break;                                                                  \
+    case 4:                                                                     \
+        __asm__ __volatile__("movl %0, %%gs:(%1)"                               \
+                             :: "r"(__u.u32), "r"(__off) : "memory");           \
+        break;                                                                  \
+    case 8:                                                                     \
+        __asm__ __volatile__("movq %0, %%gs:(%1)"                               \
+                             :: "r"(__u.u64), "r"(__off) : "memory");           \
+        break;                                                                  \
+    default:                                                                    \
+        __builtin_trap();                                                       \
+    }                                                                           \
+} while (0)
+
+/* -------------------------------------------------------------------------
+ * 8.3 单指令 %gs 原地算术层：高频计数器无锁统计（免 lock 前缀，本核中断安全）
+ * ------------------------------------------------------------------------- */
+
+/** 单指令原地累加：*this_cpu_ptr(ptr) += delta */
+#define this_cpu_add(ptr, delta) do {                                           \
+    uint64 __off = (uint64)(ptr);                                               \
+    uint64 __d   = (uint64)(delta);                                             \
+    switch (sizeof(*(ptr))) {                                                   \
+    case 1:                                                                     \
+        __asm__ __volatile__("addb %0, %%gs:(%1)"                               \
+                             :: "q"((uint8)__d), "r"(__off) : "memory");        \
+        break;                                                                  \
+    case 2:                                                                     \
+        __asm__ __volatile__("addw %0, %%gs:(%1)"                               \
+                             :: "r"((uint16)__d), "r"(__off) : "memory");       \
+        break;                                                                  \
+    case 4:                                                                     \
+        __asm__ __volatile__("addl %0, %%gs:(%1)"                               \
+                             :: "r"((uint32)__d), "r"(__off) : "memory");       \
+        break;                                                                  \
+    case 8:                                                                     \
+        __asm__ __volatile__("addq %0, %%gs:(%1)"                               \
+                             :: "r"(__d), "r"(__off) : "memory");               \
+        break;                                                                  \
+    default:                                                                    \
+        __builtin_trap();                                                       \
+    }                                                                           \
+} while (0)
+
+#define this_cpu_sub(ptr, delta)    this_cpu_add((ptr), -(int64)(delta))
+#define this_cpu_inc(ptr)           this_cpu_add((ptr), 1)
+#define this_cpu_dec(ptr)           this_cpu_add((ptr), -1)
+
 
 /* =========================================================================
  * 6. 内部跨文件原语（供 percpu_init.c 复用统一目录激活与页挂载引擎）

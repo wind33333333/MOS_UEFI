@@ -42,6 +42,7 @@ SECTIONS
     }
 
     /* 2.5 Per-CPU 静态变量模板段 (VMA=0 偏移，LMA 紧贴只读区末尾共享只读保护) */
+    . = ALIGN(64);
     _init_percpu_static_va = .;
     _init_percpu_static 0x0 : AT(_init_percpu_static_va)
     {

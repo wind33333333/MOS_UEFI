@@ -113,7 +113,9 @@ task_t *user_task;
 
 // PERCPU_FIRST cpu_control_block_t ccb = {0};
 // PERCPU uint8 xxx[248*1024];
-PERCPU uint8 yyy[256*1024 - 64];
+PERCPU uint8 yyy[256*1024];
+
+PERCPU pcpu_mgr_t mgr;
 
 void kernel_init(void) {
     asm_mem_set(_start_bss,0x0,_end_bss-_start_bss);    //初始化bss段
@@ -129,15 +131,11 @@ void kernel_init(void) {
     percpu_static_init();                                       //percpu静态区初始化
     buddy_system_init();                                        //初始化伙伴系统
 
-    uint64 *per_x1 = alloc_percpu_align(64,64);
-    uint64 *per_x2 = alloc_percpu_align(64,64);
-    uint64 *per_x3 = alloc_percpu_align(64,64);
-
-    free_percpu(per_x2);
-
-    per_x2 = alloc_percpu_align(64,64);
+    pcpu_mgr_t *mgr1 =  this_cpu_ptr(&mgr);
 
     while (1);
+
+
 
     slub_init();                                                //初始化slub内存分配器
     vmalloc_init();                                             //初始化vmalloc
