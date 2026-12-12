@@ -111,39 +111,25 @@ void user_test_payload(void) {
 
 task_t *user_task;
 
-// PERCPU_FIRST cpu_control_block_t ccb = {0};
-// PERCPU uint8 xxx[248*1024];
-PERCPU uint8 yyy[256*1024];
-
-PERCPU pcpu_mgr_t mgr;
-
 void kernel_init(void) {
     asm_mem_set(_start_bss,0x0,_end_bss-_start_bss);    //初始化bss段
     vm_layout_init();                                           //规划虚拟内存空间初始化
     tmp_boot_info_init();                                       //boot_info映射虚拟地址空间
     output_init();                                              //初始化输出控制台
     idt_init();                                                 //中断描述符表初始化
-    boot_exception_init();                                      //0-31号临时异常注册成功
+    boot_exception_init();                                      //0-31号临时异常注册
     memblock_init();                                            //初始化启动内存分配器
-    cpu_topo_init();                                            //cpu拓扑
-    numa_node_init();                                           //numa节点初始化
+    get_cpu_info();                                             //获取cpu相关信息
+    parse_numa_node();                                          //解析numa节点
+    memblock_set_node();                                        //给memblock内存打上numa节点标记
+
     kpage_table_init();                                         //初始化正式内核页表
     percpu_static_init();                                       //percpu静态区初始化
     buddy_system_init();                                        //初始化伙伴系统
-
-    pcpu_mgr_t *mgr1 =  this_cpu_ptr(&mgr);
-
-    while (1);
-
-
-
     slub_init();                                                //初始化slub内存分配器
     vmalloc_init();                                             //初始化vmalloc
-
     per_cpu_init();                                             //加载cpu资源
     per_cpu_alloc_resources();                                  //给所有cpu分配资源
-
-    /////////////////////////////////////////////////////////////////////////////////////////////////////
     apic_table_init();                                          //apic表初始化
     video_mem_map();                                            //映射显存到虚拟地址空间
     ioapic_init();                                              //初始化ioapic
@@ -172,7 +158,7 @@ void kernel_init(void) {
     user_task = create_user_task(user_test_payload);
     enqueue_task_eevdf(user_task);
 
-    idle_task();
+    idle1_task();
 
     bus_init();                                                 //总线初始化
     ap_init();                                                  //初始化ap核

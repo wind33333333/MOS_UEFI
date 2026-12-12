@@ -2,6 +2,11 @@
 #include "time_core.h"
 #include "../sched/sched.h"
 #include "../sched/task.h"
+#include "../mm/percpu.h"
+
+PERCPU uint64  timer_ticks;            /* Local APIC Timer 累计滴答数 */
+PERCPU uint64  interrupt_count;        /* 本核累计响应中断次数 */
+PERCPU sleep_queue_t  sleep_queue = {0};            /* 睡眠定时队列 */
 
 void ksleep_us(uint64 delay_us) {
     uint64 flags;

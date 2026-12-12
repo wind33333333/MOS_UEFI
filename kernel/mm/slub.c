@@ -4,6 +4,8 @@
 #include "../include/buddy.h"
 #include "printk.h"
 
+PERCPU void *kmem_cache_cpu;         /* SLUB 每核无锁对象池指针 */
+
 
 char kmem_cache_name[] = "kmem_cache";
 kmem_cache_t kmem_cache;
@@ -108,7 +110,7 @@ void *kmem_cache_alloc(kmem_cache_t *cache) {
         return object;
     }
 
-    uint8 current_nid = THIS_CCB->numa_node;
+    uint8 current_nid = this_cpu_read(&nid);
     kmem_cache_node_t *n = &cache->node[current_nid];
     page_t *new_page = NULL;
 

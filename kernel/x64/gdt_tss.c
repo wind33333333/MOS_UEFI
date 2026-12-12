@@ -2,6 +2,7 @@
 #include "cpu.h"
 #include "slub.h"
 #include "vmalloc.h"
+#include "../mm/percpu.h"
 
 // 1. 基础段类型 (统一，没必要区分32/64)
 #define TYPE_CODE           (0xAUL << 40)  // 可执行、可读代码段
@@ -29,6 +30,19 @@
 #define USER_CODE32_DESC    (TYPE_CODE | DPL_3 | S | P | LIMIT_4G | DB | G)
 #define USER_DATA_DESC      (TYPE_DATA | DPL_3 | S | P | LIMIT_4G | DB | G) // 32位和64位通用！
 
+
+/* --- 硬件描述符区 (按 64 字节缓存行独立对齐) --- */
+PERCPU_ALIGNED(64) gdt_t  gdt = {
+    .null_desc = 0,
+    .kernel_code64_desc = KERNEL_CODE64_DESC,
+    .kernel_data_desc = KERNEL_DATA_DESC,
+    .user_code64_desc = USER_CODE32_DESC,
+    .user_data_desc = USER_DATA_DESC,
+    .user_code64_desc = USER_CODE64_DESC,
+    .tss_desc = 0
+}; /* 本核独立 GDT 表 */
+
+PERCPU_ALIGNED(64) tss_t  tss; /* 本核独立 TSS (含 RSP0 / IST 栈) */
 
 
 /**
@@ -59,20 +73,16 @@ static inline void set_tss_desc(uint64 *tss_desc_ptr, tss_t *tss) {
 
 
 void gdt_tss_init(uint32 logical_id) {
-    cpu_control_block_t *per_cpu =  cpu_lid_by_ccb(logical_id);
-    gdt_t *gdt = &per_cpu->gdt;
-    gdt->kernel_code64_desc = KERNEL_CODE64_DESC;
-    gdt->kernel_data_desc = KERNEL_DATA_DESC;
-    gdt->user_code32_desc = USER_CODE32_DESC;
-    gdt->user_data_desc = USER_DATA_DESC;
-    gdt->user_code64_desc = USER_CODE64_DESC;
-
-    tss_t *tss = &per_cpu->tss;
+    gdt_t *gdt = per_cpu_ptr(gdt, logical_id);
+    tss_t *tss = per_cpu_ptr(tss, logical_id);
     set_tss_desc(gdt->tss_desc,tss);
-    tss->rsp0 = (uint64)vmalloc(2*4096) + 2*4096;       // 内核栈 8K
+    tss->rsp0 = (uint64)kmalloc(2*4096) + 2*4096;       // 内核栈 8K
     tss->ist1 = (uint64)kmalloc(2*4096) + 2*4096;       // 8: Double Fault (#DF) 双重故障 8K
     tss->ist2 = (uint64)kmalloc(2*4096) + 2*4096;       // 2: NMI 不可屏蔽中断 8K
     tss->ist3 = (uint64)kmalloc(2*4096) + 2*4096;       // 18: Machine Check (#MC) 机器检查 8K
     tss->ist4 = (uint64)kmalloc(2*4096) + 2*4096;       // 1: Debug (#DB) 调试异常 8K
 
+    asm_lgdt(gdt);
+    asm_ltr();
 }
+

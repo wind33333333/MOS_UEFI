@@ -1,7 +1,14 @@
 #pragma once
 #include "../x64/cpu_registers.h"
 #include "moslib.h"
+#include "rbtree.h"
 
+/* 每核高精度睡眠定时队列 */
+typedef struct sleep_queue_t {
+    rb_root_t  sleep_tree;      /* 睡眠任务红黑树 (以 wake_up_ns 为 Key) */
+    rb_node_t *rb_leftmost;     /* 缓存的最左节点指针 (O(1) 获取最近到期任务) */
+    uint64     next_wake_ns;    /* 下一次最近唤醒绝对时间戳 (纳秒) */
+} sleep_queue_t;
 
 // 任务微秒休眠
 void ksleep_us(uint64 delay_us);

@@ -1,5 +1,9 @@
+#include "cpu.h"
+#include "msr.h"
 #include "../mm/percpu.h"
 #include "printk.h"
+
+PERCPU_FIRST pcpu_entry_t pcpu_entry = {0};
 
 /* =========================================================================
  * 静态 Per-CPU 区几何参数计算宏
@@ -21,6 +25,24 @@
 
 /** 静态尾目录中需要挂载的最后一页页号（闭区间上界，仅在 STATIC_TAIL_BITS > 0 时有效） */
 #define STATIC_TAIL_LAST_PG ((STATIC_PAGES - (STATIC_TAIL_DIR * PCPU_PAGES_PER_DIR)) - 1U)
+
+/**
+ * @brief 为指定逻辑 CPU 核心写入 IA32_GS_BASE MSR 寄存器
+ *
+ * 将该核的 Per-CPU 私有窗口起始虚拟地址写入 GS_BASE_MSR，
+ * 随后内核即可通过 %gs:offset 单指令零偏移换算访问本核 Per-CPU 变量。
+ * 兼容后续 AP 多核上线与 CPU 热插拔场景。
+ *
+ * @param cpu_id 目标逻辑 CPU 编号（须小于 cpu_topo.nr_possible_cpus）
+ */
+void percpu_setup_cpu_gs(uint32 logical_id) {
+    if (logical_id >= cpu_topo.nr_possible_cpus) return;
+    uint64 percpu_base = pcpu_cpu_off_to_va(logical_id, 0ULL);
+    asm_wrmsr(GS_BASE_MSR, percpu_base);
+    asm_wrmsr(KERNEL_GS_BASE_MSR, 0);
+    this_cpu_write(&pcpu_entry.self,(void*)percpu_base);
+}
+
 
 /**
  * @brief 引导期静态 Per-CPU 子系统初始化
@@ -90,8 +112,7 @@ boolean percpu_static_init(void) {
     }
 
     /* 4. 配置引导核 BSP（CPU 0）的 IA32_GS_BASE 及偏移 0 处 CCB 自引用指针 */
-    asm_wrmsr(GS_BASE_MSR, percpu_vbase);
-    THIS_CCB->self = (void *)percpu_vbase;
+    percpu_setup_cpu_gs(0);
 
     return TRUE;
 }

@@ -294,8 +294,7 @@ void buddy_system_init(void) {
 
     /* 6. 一行完成 PMM 静态分支门面升级（VMM 与 Per-CPU 自动切到 Buddy） */
     pmm_mark_buddy_ready();
-    pcp_pageset_t *pcp = this_cpu_ptr(&pcp_pageset);
-    list_head_init(&pcp->list);
+    list_head_init(&this_cpu_ptr(&pcp_pageset)->list);
 
     // 7. 打印各激活 NUMA 节点接管到的空闲内存统计，便于启动期核验
     uint64 total_free_pages = 0;

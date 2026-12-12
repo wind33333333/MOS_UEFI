@@ -1,4 +1,7 @@
 #include "percpu.h"
+
+#include "cpu.h"
+#include "msr.h"
 #include "pmm.h"
 #include "printk.h"
 
@@ -12,26 +15,6 @@ pcpu_mgr_t g_pcpu;
 /** 动态分配可参与扫描与回收的最低目录号（跳过被静态区 100% 占满的前置目录） */
 #define PCPU_FIRST_DYN_DIR (PCPU_STATIC_END_OFF >> PCPU_BMAP_SPAN_SHIFT)
 
-/**
- * @brief 为指定逻辑 CPU 核心写入 IA32_GS_BASE MSR 寄存器
- *
- * 将该核的 Per-CPU 私有窗口起始虚拟地址写入 GS_BASE_MSR，
- * 随后内核即可通过 %gs:offset 单指令零偏移换算访问本核 Per-CPU 变量。
- * 兼容后续 AP 多核上线与 CPU 热插拔场景。
- *
- * @param cpu_id 目标逻辑 CPU 编号（须小于 cpu_topo.nr_possible_cpus）
- */
-void alloc_percpu_setup_cpu_gs(uint32 cpu_id) {
-    if (cpu_id >= cpu_topo.nr_possible_cpus) {
-        return;
-    }
-
-    uint64 gs_base = pcpu_cpu_off_to_va(cpu_id, 0ULL);
-    uint32 lo      = (uint32)(gs_base & 0xFFFFFFFFULL); /* MSR 低 32 位写入 EAX */
-    uint32 hi      = (uint32)(gs_base >> 32);           /* MSR 高 32 位写入 EDX */
-
-    __asm__ __volatile__("wrmsr" :: "c"(GS_BASE_MSR), "a"(lo), "d"(hi) : "memory");
-}
 
 /* =========================================================================
  * 1. 位图检索原语（64 位字级快速跳过，杜绝未定义移位）

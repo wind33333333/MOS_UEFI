@@ -1,9 +1,8 @@
 #include "memblock_init.h"
-#include "../x64/cpu.h"
 #include "../include/vmm.h"
 #include "../include/printk.h"
 #include "../include/errno.h"
-#include "slub.h"
+#include "../x64/numa_node.h"
 
 #define MAX(a, b) ((a) > (b) ? (a) : (b))
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
@@ -296,7 +295,10 @@ cleanup_reserved:
 /**
  * @brief NUMA SRAT 节点盖章 (切割时自然继承 type)
  */
-void memblock_set_node_by_intersection(memblock_type_t *mem_type, uint64 srat_base, uint64 srat_size, uint8 nid) {
+static void memblock_set_node_by_intersection(memblock_type_t *mem_type, numa_mem_region_t *numa_reg) {
+    uint64 srat_base = numa_reg->base;
+    uint64 srat_size = numa_reg->size;
+    uint8 nid = numa_reg->node_id;
     uint64 srat_end = srat_base + srat_size;
 
     for (uint32 i = 0; i < mem_type->count; i++) {
@@ -343,6 +345,22 @@ void memblock_set_node_by_intersection(memblock_type_t *mem_type, uint64 srat_ba
 
             mem_type->region[i].nid = nid; // 精准盖章
         }
+    }
+}
+
+void memblock_set_node() {
+    // 1. 遍历界碑表，对 Memblock 的所有资产和债务逐一盖章
+    for (uint32 i = 0; i < numa_info.numa_mem_count; i++) {
+        numa_mem_region_t *reg = &numa_info.numa_mem_region[i];
+
+        // 资产簿 (空闲内存) 盖章
+        memblock_set_node_by_intersection(&memblock.memory, reg);
+
+        // 债务簿 (保留内存) 盖章，确保未来的 memblock_free 能够精准寻祖
+        memblock_set_node_by_intersection(&memblock.reserved, reg);
+
+        // 所有物理内存盖章
+        memblock_set_node_by_intersection(&memblock.phys_map, reg);
     }
 }
 

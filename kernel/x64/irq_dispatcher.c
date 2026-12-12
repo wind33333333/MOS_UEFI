@@ -2,7 +2,12 @@
 #include "../x64/cpu.h"
 #include "printk.h"
 #include "moslib.h"
+#include "../mm/percpu.h"
 #include "errno.h"
+
+PERCPU irq_desc_t      irq_table[223];         /* 外部中断向量路由表 (向量 32..254，共 223 项) */
+PERCPU uint32          irq_lock;               /* 中断路由表自旋锁 */
+PERCPU uint8           lint_nmi;               /* NMI 绑定的 LINT 引脚号 */
 
 irq_override_info_t irq_override_info = {0};
 
@@ -45,7 +50,7 @@ int32 register_irq(uint32 target_cpu_id, int32 vector, irq_handler_f handler, vo
     if (vector < 32 || vector >= 256 || target_cpu_id >= cpu_topo.nr_possible_cpus) return -EINVAL;
 
     // 2. 获取目标 CPU 的控制块指针 (核心：跨 CPU 寻址！)
-    cpu_control_block_t *target_cpu = cpu_lid_by_ccb(target_cpu_id);
+    pcpu_entry_t *target_cpu = cpu_lid_by_ccb(target_cpu_id);
     if (!target_cpu) return -ENODEV;
 
     // 3. 计算在 target_cpu->irq_table 中的实际索引 (0 ~ 223)
@@ -96,7 +101,7 @@ int32 unregister_irq(uint32 target_cpu_id, int32 vector, void *dev_id) {
     if (vector < 32 || vector >= 256 || target_cpu_id >= cpu_topo.nr_possible_cpus) return -EINVAL;
 
     // 2. 获取目标 CPU 的控制块指针 (核心：跨 CPU 寻址！)
-    cpu_control_block_t *target_cpu = cpu_lid_by_ccb(target_cpu_id);
+    pcpu_entry_t *target_cpu = cpu_lid_by_ccb(target_cpu_id);
     if (!target_cpu) return -ENODEV;
 
     uint32 irq_index = vector - 32;
@@ -152,7 +157,7 @@ int32 unregister_irq(uint32 target_cpu_id, int32 vector, void *dev_id) {
 int32 alloc_irq_vector(uint32 target_cpu_id, uint32 count, uint32 align, irq_alloc_strategy_t strategy) {
     if (count == 0 || align == 0 || target_cpu_id >= cpu_topo.nr_possible_cpus) return -EINVAL;
 
-    cpu_control_block_t *target_cpu = cpu_lid_by_ccb(target_cpu_id);
+    pcpu_entry_t *target_cpu = cpu_lid_by_ccb(target_cpu_id);
     if (!target_cpu) return -ENODEV;
 
     int32 allocated_base = -1;
@@ -229,7 +234,7 @@ int32 free_irq_vector(uint32 target_cpu_id, int32 base_vector, uint32 count) {
         return -EINVAL;
         }
 
-    cpu_control_block_t *target_cpu = cpu_lid_by_ccb(target_cpu_id);
+    pcpu_entry_t *target_cpu = cpu_lid_by_ccb(target_cpu_id);
     if (!target_cpu) return -ENODEV;
 
     uint64 flags;

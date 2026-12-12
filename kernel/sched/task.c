@@ -2,6 +2,10 @@
 #include "slub.h"
 #include "sched.h"
 #include "sched_eevdf.h"
+#include "../mm/percpu.h"
+
+PERCPU struct task_t  *cur_task;               /* 当前正在本核运行的任务 */
+PERCPU struct task_t  *idle_task;              /* 本核兜底空闲任务 (idle) */
 
 // 外部汇编函数声明
 void ret_from_fork();
@@ -232,7 +236,7 @@ void set_task_time_slice(task_t *task, uint64 new_slice_ns) {
 }
 
 
-void idle_task(void) {
+void idle1_task(void) {
     while(TRUE) {
         // 1. 关中断：锁死物理大门，防止在判断期间有中断闯入！
         asm_cli();

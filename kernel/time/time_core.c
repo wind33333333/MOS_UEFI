@@ -3,6 +3,20 @@
 #include "../x64/cpu.h"
 #include "time.h"
 #include "printk.h"
+#include "../mm/percpu.h"
+
+/* 核心运行生命周期状态 */
+typedef enum {
+    CPU_STATE_OFFLINE = 0,      /* 尚未唤醒或已热拔下线 */
+    CPU_STATE_BOOTING,          /* AP 启动引导中 */
+    CPU_STATE_IDLE,             /* 空闲态 (执行 hlt) */
+    CPU_STATE_RUNNING,          /* 正在执行内核态或用户态任务 */
+    CPU_STATE_PANIC             /* 核心已崩溃停机 */
+} cpu_state_t;
+
+PERCPU cpu_state_t     state;                  /* 当前核心运行状态 */
+PERCPU clockevent_t   *active_ce;              /* 本核当前激活的时钟事件设备 */
+PERCPU uint64          next_deadline_ns;       /* 下一次定时中断到期时间 (纳秒) */
 
 timekeeper_t   g_timekeeper;
 static clocksource_t *g_cs_list[8];

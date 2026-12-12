@@ -1,6 +1,4 @@
 #pragma once
-
-#include "../x64/cpu.h"
 #include "vmm.h"
 
 
@@ -76,6 +74,22 @@
 /* =========================================================================
  * 4. 核心数据结构定义（极致精简，零多余掩码，全缓存行对齐）
  * ========================================================================= */
+
+/*
+ * 每核 Per-CPU 固定入口头（严格锚定在各核窗口偏移 0，供 %gs 汇编热路径直接寻址）
+ * 汇编偏移契约（修改字段顺序必须同步更新 syscall / hwirq 汇编入口）：
+ *   %gs:0x00 -> self
+ *   %gs:0x08 -> hwirq_rsp_top
+ *   %gs:0x10 -> kernel_rsp_top
+ *   %gs:0x18 -> tmp_user_rsp
+ */
+typedef struct pcpu_entry_t {
+    struct pcpu_entry_t     *self;          /* 自引用线性地址指针 (快速从 %gs 还原常规指针) */
+    uint64          hwirq_rsp_top;          /* 硬件中断独立栈顶 */
+    uint64          kernel_rsp_top;         /* 当前线程内核栈顶 (与 tss.rsp0 保持同步) */
+    uint64          tmp_user_rsp;           /* SYSCALL 入口暂存用户态 RSP 的草稿槽 */
+} pcpu_entry_t;
+
 
 /**
  * @brief 一级目录项（严格 32 字节，2 项精准填满 1 条 64 B 缓存行）
@@ -412,7 +426,7 @@ boolean pcpu_populate_range(uint32 dir_idx, uint32 pg_start, uint32 pg_end);
 boolean percpu_static_init(void);
 
 /** 为指定逻辑 CPU 核心写入 IA32_GS_BASE（供 AP 上线或热插拔阶段调用） */
-void    alloc_percpu_setup_cpu_gs(uint32 cpu_id);
+void percpu_setup_cpu_gs(uint32 logical_id);
 
 /** 动态分配指定尺寸与对齐要求的 Per-CPU 对象，返回窗口内偏移（强转为指针，失败返回 NULL） */
 void   *alloc_percpu_align(uint64 size, uint64 align);
@@ -426,3 +440,34 @@ void    free_percpu(void *ptr);
 
 /** 主动触发空页滞回缓冲收缩，将全系统缓冲空页数降至 target_empty_pages，返回实际回收页数 */
 uint32  alloc_percpu_reclaim(uint32 target_empty_pages);
+
+static inline uint64 asm_rdgsbase(void) {
+    uint64 gsbase;
+    __asm__ __volatile__(
+        "rdgsbase %0 \n\t"
+        : "=r"(gsbase)
+        :
+        : "cc"
+    );
+    return gsbase;
+}
+
+static inline void asm_wrgsbase(void *gsbase) {
+    __asm__ __volatile__(
+        "wrgsbase %0 \n\t"
+        :
+        : "r"(gsbase)
+        : "cc"
+    );
+}
+
+static inline void asm_swapgs(void) {
+    __asm__ __volatile__(
+        "swapgs \n\t"
+        :
+        :
+        : "memory"
+    );
+}
+
+extern PERCPU_FIRST pcpu_entry_t pcpu_entry;

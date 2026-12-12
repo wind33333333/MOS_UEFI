@@ -8,7 +8,8 @@
 buddy_system_t buddy_system;
 
 PERCPU pcp_pageset_t pcp_pageset = {
-    .high = 2,
+    .high = 64,
+    .batch = 32
 };                    /* Buddy Per-CPU 页帧本地缓存 */
 
 // =========================================================================
@@ -117,7 +118,7 @@ void __buddy_free_locked(numa_zone_t *zone, page_t *page, uint32 order, uint8 ni
 // 前置条件：本地中断已关闭
 // =========================================================================
 static uint32 pcp_refill_batch(pcp_pageset_t *pcp) {
-    uint8 nid = pcp->nid;
+    uint8 nid = this_cpu_read(&nid);
     numa_zone_t *zone = &buddy_system.zones[nid];
     uint32 target = pcp->batch;
     uint32 harvested = 0;
@@ -160,7 +161,7 @@ static void pcp_drain_batch(pcp_pageset_t *pcp, uint32 count_to_drain) {
         count_to_drain = pcp->count;
     }
 
-    uint8 nid = pcp->nid;
+    uint8 nid = this_cpu_read(&nid);
     numa_zone_t *zone = &buddy_system.zones[nid];
 
     spin_lock(&zone->lock);
@@ -189,20 +190,15 @@ void buddy_pcp_init_cpu(void) {
     local_irq_save(&irq_flags);
 
     pcp_pageset_t *pcp = this_cpu_ptr(&pcp_pageset);
-    uint8 local_nid = THIS_CCB->numa_node;
-    if (local_nid >= buddy_system.active_nodes) {
-        local_nid = 0;
-    }
-
     list_head_init(&pcp->list);
     pcp->count      = 0;
-    pcp->nid        = local_nid;
     pcp->alloc_hits = 0;
     pcp->free_hits  = 0;
 
     // 根据本地 NUMA 节点的物理内存规模自适应计算 batch 水位：
     // 经验公式：每 128MB 内存分配 1 个 batch 额度，钳位在 [8, 64] 之间
     // 例：4GB 节点 -> batch = 32, high = 192 (约 768KB/核)
+    uint8 local_nid = this_cpu_read(&nid);
     uint64 node_pages = buddy_system.zones[local_nid].free_pages_count;
     uint32 batch = (uint32)(node_pages >> 15); // node_pages / 32768 (每 128MB 计 1)
     if (batch < PCP_BATCH_MIN) batch = PCP_BATCH_MIN;
@@ -236,7 +232,7 @@ page_t *buddy_alloc_pages_node(uint32 order, uint8 target_nid) {
     if (order > MAX_ORDER) return NULL;
 
     // 1. 推导并归一化目标 NUMA 节点
-    uint8 local_nid = THIS_CCB->numa_node;
+    uint8 local_nid = this_cpu_read(&nid);
     if (local_nid >= buddy_system.active_nodes) {
         local_nid = 0;
     }
@@ -370,7 +366,7 @@ void buddy_free_pages(page_t *page) {
 
         pcp_pageset_t *pcp = this_cpu_ptr(&pcp_pageset);
 
-        if (pcp->high > 0 && pcp->nid == nid) {
+        if (pcp->high > 0 && this_cpu_read(&nid) == nid) {
             if (page->flags & ((1ULL << PG_BUDDY) | (1ULL << PG_PCP))) {
                 local_irq_restore(irq_flags);
                 PR_ERROR("PMM PANIC: Double free detected in PCP! page=%p\n", page);

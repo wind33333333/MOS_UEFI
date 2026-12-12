@@ -1,7 +1,9 @@
 #include "../sched/sched.h"
 #include "../time/timer.h"
 #include "../sched/sched_eevdf.h"
+#include "../mm/percpu.h"
 
+PERCPU uint64          context_switches;       /* 本核累计上下文切换次数 */
 
 void context_switch(uint64 *prev_rsp, uint64 *next_rsp);
 

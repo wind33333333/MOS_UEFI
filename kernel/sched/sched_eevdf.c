@@ -1,5 +1,8 @@
 #include "../sched/sched_eevdf.h"
 #include "../sched/sched.h"
+#include "../mm/percpu.h"
+
+PERCPU run_queue_t  run_queue = {0}; /* EEVDF 就绪队列 */
 
 /**
  * @brief 核心计算：重新计算当前节点的子树最小 Vd
