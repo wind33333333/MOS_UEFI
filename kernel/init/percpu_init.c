@@ -3,8 +3,6 @@
 #include "../mm/percpu.h"
 #include "printk.h"
 
-PERCPU_FIRST pcpu_entry_t pcpu_entry = {0};
-
 /* =========================================================================
  * 静态 Per-CPU 区几何参数计算宏
  *   说明：链接脚本符号 _start_percpu_static / _end_percpu_static 仅在链接期确定地址，
@@ -36,11 +34,11 @@ PERCPU_FIRST pcpu_entry_t pcpu_entry = {0};
  * @param cpu_id 目标逻辑 CPU 编号（须小于 cpu_topo.nr_possible_cpus）
  */
 void percpu_setup_cpu_gs(uint32 logical_id) {
-    if (logical_id >= cpu_topo.nr_possible_cpus) return;
+    if (logical_id >= cpu_info.nr_possible_cpus) return;
     uint64 percpu_base = pcpu_cpu_off_to_va(logical_id, 0ULL);
     asm_wrmsr(GS_BASE_MSR, percpu_base);
     asm_wrmsr(KERNEL_GS_BASE_MSR, 0);
-    this_cpu_write(&pcpu_entry.self,(void*)percpu_base);
+    this_cpu_write(&percpu_cpu_desc.self,(void*)percpu_base);
 }
 
 
@@ -56,8 +54,7 @@ void percpu_setup_cpu_gs(uint32 logical_id) {
  * @return boolean 初始化成功返回 TRUE，拓扑异常、静态区过大或物理内存不足返回 FALSE
  */
 boolean percpu_static_init(void) {
-    uint64 percpu_vbase = vm_layout.percpu_vaddr_start;
-    uint32 nr_cpus      = cpu_topo.nr_possible_cpus;
+    uint32 nr_cpus      = cpu_info.nr_possible_cpus;
     uint32 d;
 
     /* 0. 基础健壮性检查：CPU 数量合法，且静态区不得超过单核 128 MB 窗口的一半（64 MB） */

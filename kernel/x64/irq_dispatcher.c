@@ -7,7 +7,7 @@
 
 PERCPU irq_desc_t      irq_table[223];         /* 外部中断向量路由表 (向量 32..254，共 223 项) */
 PERCPU uint32          irq_lock;               /* 中断路由表自旋锁 */
-PERCPU uint8           lint_nmi;               /* NMI 绑定的 LINT 引脚号 */
+
 
 irq_override_info_t irq_override_info = {0};
 
@@ -47,10 +47,10 @@ void c_irq_dispatcher(cpu_registers_t *regs) {
  */
 int32 register_irq(uint32 target_cpu_id, int32 vector, irq_handler_f handler, void *dev_id, const char *name) {
     // 1. 参数合法性校验
-    if (vector < 32 || vector >= 256 || target_cpu_id >= cpu_topo.nr_possible_cpus) return -EINVAL;
+    if (vector < 32 || vector >= 256 || target_cpu_id >= cpu_info.nr_possible_cpus) return -EINVAL;
 
     // 2. 获取目标 CPU 的控制块指针 (核心：跨 CPU 寻址！)
-    pcpu_entry_t *target_cpu = cpu_lid_by_ccb(target_cpu_id);
+    cpu_desc_t *target_cpu = cpu_lid_by_ccb(target_cpu_id);
     if (!target_cpu) return -ENODEV;
 
     // 3. 计算在 target_cpu->irq_table 中的实际索引 (0 ~ 223)
@@ -98,10 +98,10 @@ int32 register_irq(uint32 target_cpu_id, int32 vector, irq_handler_f handler, vo
  */
 int32 unregister_irq(uint32 target_cpu_id, int32 vector, void *dev_id) {
     // 1. 参数合法性校验
-    if (vector < 32 || vector >= 256 || target_cpu_id >= cpu_topo.nr_possible_cpus) return -EINVAL;
+    if (vector < 32 || vector >= 256 || target_cpu_id >= cpu_info.nr_possible_cpus) return -EINVAL;
 
     // 2. 获取目标 CPU 的控制块指针 (核心：跨 CPU 寻址！)
-    pcpu_entry_t *target_cpu = cpu_lid_by_ccb(target_cpu_id);
+    cpu_desc_t *target_cpu = cpu_lid_by_ccb(target_cpu_id);
     if (!target_cpu) return -ENODEV;
 
     uint32 irq_index = vector - 32;
@@ -155,9 +155,9 @@ int32 unregister_irq(uint32 target_cpu_id, int32 vector, void *dev_id) {
  * @return 成功返回分配到的首个向量号 (Base Vector)；失败返回负数错误码
  */
 int32 alloc_irq_vector(uint32 target_cpu_id, uint32 count, uint32 align, irq_alloc_strategy_t strategy) {
-    if (count == 0 || align == 0 || target_cpu_id >= cpu_topo.nr_possible_cpus) return -EINVAL;
+    if (count == 0 || align == 0 || target_cpu_id >= cpu_info.nr_possible_cpus) return -EINVAL;
 
-    pcpu_entry_t *target_cpu = cpu_lid_by_ccb(target_cpu_id);
+    cpu_desc_t *target_cpu = cpu_lid_by_ccb(target_cpu_id);
     if (!target_cpu) return -ENODEV;
 
     int32 allocated_base = -1;
@@ -230,11 +230,11 @@ int32 alloc_irq_vector(uint32 target_cpu_id, uint32 count, uint32 align, irq_all
 int32 free_irq_vector(uint32 target_cpu_id, int32 base_vector, uint32 count) {
     if (count == 0 || base_vector < IRQ_DYNAMIC_LOW_BASE ||
         (base_vector + count - 1 > IRQ_DYNAMIC_FAST_LIMIT) ||
-        target_cpu_id >= cpu_topo.nr_possible_cpus) {
+        target_cpu_id >= cpu_info.nr_possible_cpus) {
         return -EINVAL;
         }
 
-    pcpu_entry_t *target_cpu = cpu_lid_by_ccb(target_cpu_id);
+    cpu_desc_t *target_cpu = cpu_lid_by_ccb(target_cpu_id);
     if (!target_cpu) return -ENODEV;
 
     uint64 flags;

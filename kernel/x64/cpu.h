@@ -38,7 +38,7 @@ typedef struct {
 
 typedef struct {
     cpu_model_t model;                  /* cpu型号信息 */
-    cpu_core_t  *core_hw;                /* 动态硬件拓扑数组，长度严格由 nr_possible_cpus 决定 */
+    cpu_core_t  *core;                /* 动态硬件拓扑数组，长度严格由 nr_possible_cpus 决定 */
     uint32      *logicid_to_apicid;       /* 动态映射表：逻辑核号 -> 硬件 APIC ID */
     uint64      *possible_mask;           /* 动态位图：所有可能存在的 CPU (含热插拔预留核) */
     uint64      *present_mask;            /* 动态位图：开机时已启用的物理/虚拟 CPU */
@@ -48,16 +48,33 @@ typedef struct {
     uint32      nr_online_cpus;          /* 当前已完成初始化并在线运行的核心数 */
 } cpu_info_t;
 
-/* 每核只读身份与拓扑标识（16 字节，启动固化后运行期永不修改） */
-typedef struct cpu_ids_t {
-    uint32 logical_id;   /* 内核逻辑编号 (0 永远为 BSP) */
-    uint32 apic_id;      /* 硬件 APIC / x2APIC ID (发送 IPI 高频使用) */
-    uint32 acpi_proc_id; /* ACPI 处理器 UID */
-    uint8  nid;          /* 所属本地 NUMA Node ID（初始化固化，免热路径查表） */
-} cpu_ids_t;
+/*
+ * 每核 Per-CPU 固定入口头（严格锚定在各核窗口偏移 0，总计 48 字节，单缓存行常驻）
+ * 汇编偏移契约（前 4 个字段顺序严禁改动，须与 syscall / hwirq 汇编入口保持一致）：
+ *   %gs:0x00 -> self
+ *   %gs:0x08 -> hwirq_rsp_top
+ *   %gs:0x10 -> kernel_rsp_top
+ *   %gs:0x18 -> tmp_user_rsp
+ */
+typedef struct cpu_desc_t {
+    /* --- 汇编热路径入口区 (0x00 .. 0x1F，32 B) --- */
+    struct cpu_desc_t *self;           /* +0x00: 自引用线性基址（快速从 %gs 还原常规指针） */
+    uint64               hwirq_rsp_top;  /* +0x08: 硬件中断独立栈顶 */
+    uint64               kernel_rsp_top; /* +0x10: 当前线程内核栈顶（与 tss.rsp0 同步） */
+    uint64               tmp_user_rsp;   /* +0x18: SYSCALL 入口暂存用户态 RSP 的草稿槽 */
 
-extern cpu_info_t  cpu_topo;
-extern cpu_ids_t cpu_ids;
+    /* --- 本核只读身份与拓扑标识区 (0x20 .. 0x2F，16 B，启动固化后只读) --- */
+    uint32               logical_id;     /* +0x20: 内核逻辑编号（0 永远为 BSP） */
+    uint32               apic_id;        /* +0x24: 硬件 APIC / x2APIC ID（发送 IPI 高频使用） */
+    uint32               acpi_proc_id;   /* +0x28: ACPI 处理器 UID */
+    uint8                nid;            /* +0x2C: 所属本地 NUMA Node ID */
+    uint8                lint_nmi;       /* +0x2D: NMI 绑定的 LINT 引脚号 */
+    uint8                _pad[2];        /* +0x2E: 显式补齐至 8 字节边界（结构体共 48 B） */
+} cpu_desc_t;
+
+
+extern cpu_info_t  cpu_info;
+extern cpu_desc_t percpu_cpu_desc;
 
 
 /* =========================================================================
@@ -66,23 +83,23 @@ extern cpu_ids_t cpu_ids;
 
 /* 获取当前拓扑下每张动态位图包含的 uint64 字数 */
 static inline uint32 cpumask_nr_words(void) {
-    return CPUMASK_WORDS_FOR(cpu_topo.nr_possible_cpus);
+    return CPUMASK_WORDS_FOR(cpu_info.nr_possible_cpus);
 }
 
 static inline void cpumask_set_cpu(uint64 *mask, uint32 cpu) {
-    if (mask != NULL && cpu < cpu_topo.nr_possible_cpus) {
+    if (mask != NULL && cpu < cpu_info.nr_possible_cpus) {
         mask[cpu >> 6] |= (1ULL << (cpu & 63U));
     }
 }
 
 static inline void cpumask_clear_cpu(uint64 *mask, uint32 cpu) {
-    if (mask != NULL && cpu < cpu_topo.nr_possible_cpus) {
+    if (mask != NULL && cpu < cpu_info.nr_possible_cpus) {
         mask[cpu >> 6] &= ~(1ULL << (cpu & 63U));
     }
 }
 
 static inline boolean cpumask_test_cpu(const uint64 *mask, uint32 cpu) {
-    if (mask == NULL || cpu >= cpu_topo.nr_possible_cpus) {
+    if (mask == NULL || cpu >= cpu_info.nr_possible_cpus) {
         return FALSE;
     }
     return ((mask[cpu >> 6] & (1ULL << (cpu & 63U))) != 0) ? TRUE : FALSE;
@@ -90,13 +107,13 @@ static inline boolean cpumask_test_cpu(const uint64 *mask, uint32 cpu) {
 
 /* 原子标记指定逻辑核心上线 (供多核 AP 并发启动或热插拔上线时调用) */
 static inline void cpu_mark_online(uint32 logical_id) {
-    if (cpu_topo.online_mask == NULL || logical_id >= cpu_topo.nr_possible_cpus) {
+    if (cpu_info.online_mask == NULL || logical_id >= cpu_info.nr_possible_cpus) {
         return;
     }
     uint64 bit = (1ULL << (logical_id & 63U));
-    uint64 old = __atomic_fetch_or(&cpu_topo.online_mask[logical_id >> 6], bit, __ATOMIC_SEQ_CST);
+    uint64 old = __atomic_fetch_or(&cpu_info.online_mask[logical_id >> 6], bit, __ATOMIC_SEQ_CST);
     if ((old & bit) == 0) {
-        __atomic_add_fetch(&cpu_topo.nr_online_cpus, 1, __ATOMIC_SEQ_CST);
+        __atomic_add_fetch(&cpu_info.nr_online_cpus, 1, __ATOMIC_SEQ_CST);
     }
 }
 
@@ -106,19 +123,19 @@ static inline void cpu_mark_online(uint32 logical_id) {
 
 /* 逻辑核心号 -> 硬件 APIC ID (未初始化或越界返回 CPU_INVALID_ID) */
 static inline uint32 cpu_lid_to_aid(uint32 lid) {
-    if (cpu_topo.logicid_to_apicid == NULL || lid >= cpu_topo.nr_possible_cpus) {
+    if (cpu_info.logicid_to_apicid == NULL || lid >= cpu_info.nr_possible_cpus) {
         return CPU_INVALID_ID;
     }
-    return cpu_topo.logicid_to_apicid[lid];
+    return cpu_info.logicid_to_apicid[lid];
 }
 
 /* 硬件 APIC ID -> 逻辑核心号 (未命中返回 CPU_INVALID_ID) */
 static inline uint32 cpu_aid_to_lid(uint32 aid) {
-    if (cpu_topo.logicid_to_apicid == NULL) {
+    if (cpu_info.logicid_to_apicid == NULL) {
         return CPU_INVALID_ID;
     }
-    for (uint32 i = 0; i < cpu_topo.nr_possible_cpus; i++) {
-        if (cpu_topo.logicid_to_apicid[i] == aid) {
+    for (uint32 i = 0; i < cpu_info.nr_possible_cpus; i++) {
+        if (cpu_info.logicid_to_apicid[i] == aid) {
             return i;
         }
     }
@@ -128,7 +145,7 @@ static inline uint32 cpu_aid_to_lid(uint32 aid) {
 /* 解析 ACPI MADT，统计三项核数并通过 memblock 动态分配全部拓扑与掩码数组 */
 void get_cpu_info(void);
 void cpu_enable_feature(void);
-void per_cpu_alloc_resources(void);
+void cpu_desc_init(void);
 void per_cpu_init(void);
 void ap_init(void);
 void ap_main(void);

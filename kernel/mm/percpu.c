@@ -1,7 +1,5 @@
 #include "percpu.h"
-
 #include "cpu.h"
-#include "msr.h"
 #include "pmm.h"
 #include "printk.h"
 
@@ -280,7 +278,7 @@ static void pcpu_unpopulate_pages(uint32 dir_idx, uint64 unmap_mask) {
         /* 2. 对所有逻辑 CPU 同步执行整段解映射并回收物理页帧 */
         uint64 pg_off = dir_base_off + (((uint64)pg_start) << PCPU_PAGE_SHIFT);
         uint64 bytes  = ((uint64)run_len) << PCPU_PAGE_SHIFT;
-        for (uint32 cpu = 0U; cpu < cpu_topo.nr_possible_cpus; cpu++) {
+        for (uint32 cpu = 0U; cpu < cpu_info.nr_possible_cpus; cpu++) {
             vm_unmap_range(&kernel_space, pcpu_cpu_off_to_va(cpu, pg_off),
                            bytes, UNMAP_FLAG_FREE_PHYS);
         }
@@ -425,7 +423,7 @@ boolean pcpu_populate_range(uint32 dir_idx, uint32 pg_start, uint32 pg_end) {
             uint64 pg_off = dir_base_off + (((uint64)pg) << PCPU_PAGE_SHIFT);
 
             /* 为每个可能上线的逻辑 CPU 在其本地 NUMA 节点分配 4 KB 物理页并建立内核映射 */
-            for (uint32 cpu = 0U; cpu < cpu_topo.nr_possible_cpus; cpu++) {
+            for (uint32 cpu = 0U; cpu < cpu_info.nr_possible_cpus; cpu++) {
                 uint64 phys = pmm_alloc_node(0, cpu_lid_to_numa_lid(cpu));
                 if (phys == 0ULL) {
                     pcpu_rollback_pages(dir_idx, newly_pop_mask, pg, cpu);
@@ -560,7 +558,7 @@ static boolean pcpu_commit_in_dir(uint32 dir_idx, uint32 alloc_pos, uint32 need_
     uint64 obj_off   = (((uint64)dir_idx) << PCPU_BMAP_SPAN_SHIFT) +
                        (((uint64)alloc_pos) << PCPU_MIN_ALLOC_SHIFT);
     uint64 obj_bytes = ((uint64)need_bits) << PCPU_MIN_ALLOC_SHIFT;
-    for (uint32 cpu = 0U; cpu < cpu_topo.nr_possible_cpus; cpu++) {
+    for (uint32 cpu = 0U; cpu < cpu_info.nr_possible_cpus; cpu++) {
         asm_mem_set((void *)pcpu_cpu_off_to_va(cpu, obj_off), 0, obj_bytes);
     }
 

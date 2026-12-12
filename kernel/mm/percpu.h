@@ -75,20 +75,6 @@
  * 4. 核心数据结构定义（极致精简，零多余掩码，全缓存行对齐）
  * ========================================================================= */
 
-/*
- * 每核 Per-CPU 固定入口头（严格锚定在各核窗口偏移 0，供 %gs 汇编热路径直接寻址）
- * 汇编偏移契约（修改字段顺序必须同步更新 syscall / hwirq 汇编入口）：
- *   %gs:0x00 -> self
- *   %gs:0x08 -> hwirq_rsp_top
- *   %gs:0x10 -> kernel_rsp_top
- *   %gs:0x18 -> tmp_user_rsp
- */
-typedef struct pcpu_entry_t {
-    struct pcpu_entry_t     *self;          /* 自引用线性地址指针 (快速从 %gs 还原常规指针) */
-    uint64          hwirq_rsp_top;          /* 硬件中断独立栈顶 */
-    uint64          kernel_rsp_top;         /* 当前线程内核栈顶 (与 tss.rsp0 保持同步) */
-    uint64          tmp_user_rsp;           /* SYSCALL 入口暂存用户态 RSP 的草稿槽 */
-} pcpu_entry_t;
 
 
 /**

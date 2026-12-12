@@ -51,7 +51,7 @@ static inline void get_cpu_model_info(void) {
     uint32 max_basic_leaf = 0, max_ext_leaf = 0;
     uint32 ebx, ecx, edx;
 
-    cpu_model_t *cpu_model = &cpu_topo.model;
+    cpu_model_t *cpu_model = &cpu_info.model;
 
     // 1. 获取厂商名称 & max_basic_leaf
     asm_cpuid(0, &max_basic_leaf,
@@ -236,15 +236,15 @@ static uint64 cpu_topo_alloc_dynamic_tables(uint32 nr_possible) {
 
     /* 按 64 字节边界依次切分 5 个动态指针 */
     uint64 off = 0;
-    cpu_topo.core_hw                = (cpu_core_t *)(base + off); off += sz_hw;
-    cpu_topo.logicid_to_apicid = (uint32   *)(base + off); off += sz_lid2aid;
-    cpu_topo.possible_mask     = (uint64   *)(base + off); off += sz_possible;
-    cpu_topo.present_mask      = (uint64   *)(base + off); off += sz_present;
-    cpu_topo.online_mask       = (uint64   *)(base + off);
+    cpu_info.core                = (cpu_core_t *)(base + off); off += sz_hw;
+    cpu_info.logicid_to_apicid = (uint32   *)(base + off); off += sz_lid2aid;
+    cpu_info.possible_mask     = (uint64   *)(base + off); off += sz_possible;
+    cpu_info.present_mask      = (uint64   *)(base + off); off += sz_present;
+    cpu_info.online_mask       = (uint64   *)(base + off);
 
     /* 将逻辑核号 -> APIC ID 查表数组初始化为无效哨兵 */
     for (uint32 i = 0; i < nr_possible; i++) {
-        cpu_topo.logicid_to_apicid[i] = CPU_INVALID_ID;
+        cpu_info.logicid_to_apicid[i] = CPU_INVALID_ID;
     }
 
     return total_bytes;
@@ -328,15 +328,15 @@ void get_cpu_info(void) {
         if (madt_extract_cpu_entry(cur, madt_rev, is_guest, &hw_apic_id, &acpi_uid, &hw_flags)) {
             boolean duplicate = FALSE;
             for (uint32 i = 0; i < filled; i++) {
-                if (cpu_topo.core_hw[i].acpi_proc_id == acpi_uid) {
+                if (cpu_info.core[i].acpi_proc_id == acpi_uid) {
                     duplicate = TRUE;
-                    uint8 old_flags = cpu_topo.core_hw[i].flags;
+                    uint8 old_flags = cpu_info.core[i].flags;
 
                     /* 同一 UID 同时存在 Type 0 与 Type 9 时，强制采用 Type 9 的 32 位 x2APIC ID */
                     if (hw_flags & CPU_HW_FLAG_X2APIC) {
-                        cpu_topo.core_hw[i].apic_id = hw_apic_id;
+                        cpu_info.core[i].apic_id = hw_apic_id;
                     }
-                    cpu_topo.core_hw[i].flags |= hw_flags;
+                    cpu_info.core[i].flags |= hw_flags;
 
                     /* 仅在首次置位 PRESENT 时累加，防止 Type 0/9 合并时重复计数 */
                     if (!(old_flags & CPU_HW_FLAG_PRESENT) && (hw_flags & CPU_HW_FLAG_PRESENT)) {
@@ -347,10 +347,10 @@ void get_cpu_info(void) {
             }
 
             if (!duplicate && filled < cap_possible) {
-                cpu_topo.core_hw[filled].apic_id      = hw_apic_id;
-                cpu_topo.core_hw[filled].acpi_proc_id = acpi_uid;
-                cpu_topo.core_hw[filled].lint_nmi     = 0xFF; /* 默认未配置 NMI */
-                cpu_topo.core_hw[filled].flags        = hw_flags;
+                cpu_info.core[filled].apic_id      = hw_apic_id;
+                cpu_info.core[filled].acpi_proc_id = acpi_uid;
+                cpu_info.core[filled].lint_nmi     = 0xFF; /* 默认未配置 NMI */
+                cpu_info.core[filled].flags        = hw_flags;
                 if (hw_flags & CPU_HW_FLAG_PRESENT) {
                     present_cnt++;
                 }
@@ -363,11 +363,11 @@ void get_cpu_info(void) {
     /* 强制保证当前运行的 BSP 固定占据 logical_id == 0 */
     boolean bsp_found = FALSE;
     for (uint32 i = 0; i < filled; i++) {
-        if (cpu_topo.core_hw[i].apic_id == bsp_apic_id) {
+        if (cpu_info.core[i].apic_id == bsp_apic_id) {
             if (i != 0) {
-                cpu_core_t tmp       = cpu_topo.core_hw[0];
-                cpu_topo.core_hw[0] = cpu_topo.core_hw[i];
-                cpu_topo.core_hw[i] = tmp;
+                cpu_core_t tmp       = cpu_info.core[0];
+                cpu_info.core[0] = cpu_info.core[i];
+                cpu_info.core[i] = tmp;
             }
             bsp_found = TRUE;
             break;
@@ -379,28 +379,28 @@ void get_cpu_info(void) {
     }
 
     /* 兜底校验：正在运行的 BSP 必然处于 present 状态 */
-    if (!(cpu_topo.core_hw[0].flags & CPU_HW_FLAG_PRESENT)) {
-        cpu_topo.core_hw[0].flags |= CPU_HW_FLAG_PRESENT;
+    if (!(cpu_info.core[0].flags & CPU_HW_FLAG_PRESENT)) {
+        cpu_info.core[0].flags |= CPU_HW_FLAG_PRESENT;
         present_cnt++;
     }
 
     /* 锁定扫描统计出的三项核数 (当前仅 BSP 一颗核在线，AP 唤醒后由 cpu_mark_online 递增) */
-    cpu_topo.nr_possible_cpus = filled;
-    cpu_topo.nr_present_cpus  = present_cnt;
-    cpu_topo.nr_online_cpus   = 1;
+    cpu_info.nr_possible_cpus = filled;
+    cpu_info.nr_present_cpus  = present_cnt;
+    cpu_info.nr_online_cpus   = 1;
 
     /* 编排连续 logical_id，同步写入查表数组与三张动态 cpumask */
-    for (uint32 i = 0; i < cpu_topo.nr_possible_cpus; i++) {
-        cpu_topo.core_hw[i].logical_id     = i;
-        cpu_topo.logicid_to_apicid[i] = cpu_topo.core_hw[i].apic_id;
+    for (uint32 i = 0; i < cpu_info.nr_possible_cpus; i++) {
+        cpu_info.core[i].logical_id     = i;
+        cpu_info.logicid_to_apicid[i] = cpu_info.core[i].apic_id;
 
-        cpumask_set_cpu(cpu_topo.possible_mask, i);
-        if (cpu_topo.core_hw[i].flags & CPU_HW_FLAG_PRESENT) {
-            cpumask_set_cpu(cpu_topo.present_mask, i);
+        cpumask_set_cpu(cpu_info.possible_mask, i);
+        if (cpu_info.core[i].flags & CPU_HW_FLAG_PRESENT) {
+            cpumask_set_cpu(cpu_info.present_mask, i);
         }
     }
     /* 标记 BSP (logical_id == 0) 在线 */
-    cpumask_set_cpu(cpu_topo.online_mask, 0);
+    cpumask_set_cpu(cpu_info.online_mask, 0);
 
     /* =====================================================================
      * Pass 3：挂载 Local APIC (Type 4) 与 x2APIC (Type 10) NMI LINT 引脚配置
@@ -414,14 +414,14 @@ void get_cpu_info(void) {
         if (cur->type == MADT_TYPE_LAPIC_NMI && cur->length >= sizeof(apic_nmi_entry_t)) {
             apic_nmi_entry_t *ent = (apic_nmi_entry_t *)cur;
             if (ent->apic_id == 0xFFU) {
-                for (uint32 i = 0; i < cpu_topo.nr_possible_cpus; i++) {
-                    cpu_topo.core_hw[i].lint_nmi = ent->lint;
+                for (uint32 i = 0; i < cpu_info.nr_possible_cpus; i++) {
+                    cpu_info.core[i].lint_nmi = ent->lint;
                 }
             } else {
-                for (uint32 i = 0; i < cpu_topo.nr_possible_cpus; i++) {
-                    if (cpu_topo.core_hw[i].acpi_proc_id == ent->apic_id ||
-                        cpu_topo.core_hw[i].apic_id == ent->apic_id) {
-                        cpu_topo.core_hw[i].lint_nmi = ent->lint;
+                for (uint32 i = 0; i < cpu_info.nr_possible_cpus; i++) {
+                    if (cpu_info.core[i].acpi_proc_id == ent->apic_id ||
+                        cpu_info.core[i].apic_id == ent->apic_id) {
+                        cpu_info.core[i].lint_nmi = ent->lint;
                         break;
                     }
                 }
@@ -429,14 +429,14 @@ void get_cpu_info(void) {
         } else if (cur->type == MADT_TYPE_X2APIC_NMI && cur->length >= sizeof(x2apic_nmi_entry_t)) {
             x2apic_nmi_entry_t *ent = (x2apic_nmi_entry_t *)cur;
             if (ent->x2apic_id == 0xFFFFFFFFU) {
-                for (uint32 i = 0; i < cpu_topo.nr_possible_cpus; i++) {
-                    cpu_topo.core_hw[i].lint_nmi = ent->lint;
+                for (uint32 i = 0; i < cpu_info.nr_possible_cpus; i++) {
+                    cpu_info.core[i].lint_nmi = ent->lint;
                 }
             } else {
-                for (uint32 i = 0; i < cpu_topo.nr_possible_cpus; i++) {
-                    if (cpu_topo.core_hw[i].acpi_proc_id == ent->x2apic_id ||
-                        cpu_topo.core_hw[i].apic_id == ent->x2apic_id) {
-                        cpu_topo.core_hw[i].lint_nmi = ent->lint;
+                for (uint32 i = 0; i < cpu_info.nr_possible_cpus; i++) {
+                    if (cpu_info.core[i].acpi_proc_id == ent->x2apic_id ||
+                        cpu_info.core[i].apic_id == ent->x2apic_id) {
+                        cpu_info.core[i].lint_nmi = ent->lint;
                         break;
                     }
                 }
@@ -447,12 +447,12 @@ void get_cpu_info(void) {
     }
 
     PR_OK("[CPU] Topology ready: possible=%d, present=%d, online=%d | MADT rev=%d, guest=%s | BSP APIC=%d, memblock=%ld B\n",
-          cpu_topo.nr_possible_cpus,
-          cpu_topo.nr_present_cpus,
-          cpu_topo.nr_online_cpus,
+          cpu_info.nr_possible_cpus,
+          cpu_info.nr_present_cpus,
+          cpu_info.nr_online_cpus,
           madt_rev,
           is_guest ? "YES" : "NO",
-          cpu_topo.core_hw[0].apic_id,
+          cpu_info.core[0].apic_id,
           alloc_bytes);
 }
 

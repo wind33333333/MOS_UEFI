@@ -6,8 +6,6 @@
 #include "slub.h"
 #include "printk.h"
 
-extern vm_space_t kernel_space;
-
 // 伙伴系统最大阶对应的物理块字节大小 (例如 MAX_ORDER=10 -> 4MB)
 #define BUDDY_MAX_BLOCK_SIZE ((uint64)PAGE_4K_SIZE << MAX_ORDER)
 #define BUDDY_ALIGN_DOWN(x)  ((x) & ~(BUDDY_MAX_BLOCK_SIZE - 1))

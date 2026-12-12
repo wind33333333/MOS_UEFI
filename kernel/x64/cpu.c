@@ -1,17 +1,19 @@
 #include "cpu.h"
-
 #include "alternative_init.h"
+#include "apic_init.h"
+#include "gdt_tss.h"
+#include "idt.h"
 #include "irq_dispatcher.h"
-#include "../init/acpi_init.h"
-#include "../init/memblock_init.h"   /* 按你项目实际路径调整 (若已在 include 路径下可改为 "memblock.h") */
+#include "../init/memblock_init.h"
 #include "msr.h"
 #include "printk.h"
+#include "time_core.h"
 #include "../mm/percpu.h"
 
 /* 全局 CPU 拓扑与状态位图统一收口实例 */
-cpu_info_t cpu_topo = {0};
+cpu_info_t cpu_info = {0};
 
-PERCPU cpu_ids_t cpu_ids = {0};
+PERCPU_FIRST cpu_desc_t percpu_cpu_desc = {0};
 
 uint64 cpu_featuer_mask =0;
 
@@ -244,25 +246,16 @@ void cpu_enable_feature(void) {
 }
 
 
-
-
-
-
-
-
-
-void per_cpu_alloc_resources(void) {
-    uint32 cpu_count = cpu_topo.nr_possible_cpus;
-    cpu_core_t *cpu_hw = cpu_topo.core_hw;
+void cpu_desc_init(void) {
+    uint32 cpu_count = cpu_info.nr_possible_cpus;
+    cpu_core_t *cpu_core = cpu_info.core;
     for (uint32 i=0;i < cpu_count;i++) {
-        pcpu_entry_t *pentry = this_cpu_ptr(&pcpu_entry);
-        pentry->hwirq_rsp_top = (uint64)kmalloc(4096*4)+4096*4;
-        pentry->logical_id = cpu_hw[i].logical_id;
-        per_ccb->apic_id = cpu_hw[i].apic_id;
-        per_ccb->acpi_proc_id = cpu_hw[i].acpi_proc_id;
-        per_ccb->lint_nmi = cpu_hw[i].lint_nmi;
-        gdt_tss_init(i);
-        per_ccb = (void*)((uint64)per_ccb+PERCPU_WINDOW_SIZE);
+        cpu_desc_t *cpu_desc = per_cpu_ptr(&percpu_cpu_desc,i);
+        cpu_desc->logical_id = cpu_core[i].logical_id;
+        cpu_desc->apic_id = cpu_core[i].apic_id;
+        cpu_desc->acpi_proc_id = cpu_core[i].acpi_proc_id;
+        cpu_desc->nid = cpu_lid_to_numa_lid(cpu_desc->logical_id);
+        cpu_desc->lint_nmi = cpu_core[i].lint_nmi;
     }
 }
 
@@ -319,6 +312,7 @@ void per_cpu_init(void){
     uint32 logical_id = cpu_aid_to_lid(apic_id);
     percpu_setup_cpu_gs(logical_id);                        //设置bsp核gs基地址
     gdt_tss_init(logical_id);
+    this_cpu_write(&pcpu_entry.hwirq_rsp_top,(uint64)kmalloc(4096*4)+4096*4); //给分配硬件堆栈
     asm_lidt();                                             // 装载 IDTR
     syscall_init();                                         //初始化系统调用
     clockevent_per_cpu_init();                              //设置核心定时器
