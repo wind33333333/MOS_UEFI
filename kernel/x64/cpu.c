@@ -247,20 +247,6 @@ void cpu_enable_feature(void) {
 }
 
 
-void cpu_desc_init(void) {
-    uint32 cpu_count = cpu_info.nr_possible_cpus;
-    cpu_core_t *cpu_core = cpu_info.core;
-    for (uint32 i=0;i < cpu_count;i++) {
-        cpu_desc_t *cpu_desc = per_cpu_ptr(&percpu_cpu_desc,i);
-        cpu_desc->logical_id = cpu_core[i].logical_id;
-        cpu_desc->apic_id = cpu_core[i].apic_id;
-        cpu_desc->acpi_proc_id = cpu_core[i].acpi_proc_id;
-        cpu_desc->nid = cpu_lid_to_numa_lid(cpu_desc->logical_id);
-        cpu_desc->lint_nmi = cpu_core[i].lint_nmi;
-    }
-}
-
-
 extern void syscall_entry(void);
 #define EFER_SCE        (1ULL << 0)
 #define RFLAGS_TF       (1ULL << 8)   /* 0x00100: 单步调试陷阱标志 */

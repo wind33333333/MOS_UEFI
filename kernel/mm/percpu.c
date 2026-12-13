@@ -1,5 +1,4 @@
 #include "percpu.h"
-#include "../x64/cpu.h"
 #include "pmm.h"
 #include "printk.h"
 

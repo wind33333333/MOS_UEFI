@@ -56,7 +56,7 @@ typedef struct {
  */
 typedef struct cpu_desc_t {
     /* --- 汇编热路径入口区 (0x00 .. 0x1F，32 B) --- */
-    struct cpu_desc_t *self;           /* +0x00: 自引用线性基址（快速从 %gs 还原常规指针） */
+    void                 *self;           /* +0x00: 自引用线性基址（快速从 %gs 还原常规指针） */
     uint64               hwirq_rsp_top;  /* +0x08: 硬件中断独立栈顶 */
     uint64               kernel_rsp_top; /* +0x10: 当前线程内核栈顶（与 tss.rsp0 同步） */
     uint64               tmp_user_rsp;   /* +0x18: SYSCALL 入口暂存用户态 RSP 的草稿槽 */
@@ -142,7 +142,6 @@ static inline uint32 cpu_aid_to_lid(uint32 aid) {
 /* 解析 ACPI MADT，统计三项核数并通过 memblock 动态分配全部拓扑与掩码数组 */
 void get_cpu_info(void);
 void cpu_enable_feature(void);
-void cpu_desc_init(void);
 void per_cpu_init(void);
 void ap_init(void);
 void ap_main(void);

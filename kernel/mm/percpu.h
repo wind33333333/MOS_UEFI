@@ -1,4 +1,6 @@
 #pragma once
+#include "../x64/cpu.h"
+#include "../x64/msr.h"
 #include "vmm.h"
 
 
@@ -411,9 +413,6 @@ boolean pcpu_populate_range(uint32 dir_idx, uint32 pg_start, uint32 pg_end);
 /** 引导期静态 Per-CPU 区初始化：挂载静态页、锁定尾目录静态位、拷贝初值并配置 BSP %gs */
 boolean percpu_static_init(void);
 
-/** 为指定逻辑 CPU 核心写入 IA32_GS_BASE（供 AP 上线或热插拔阶段调用） */
-void percpu_setup_cpu_gs(uint32 logical_id);
-
 /** 动态分配指定尺寸与对齐要求的 Per-CPU 对象，返回窗口内偏移（强转为指针，失败返回 NULL） */
 void   *alloc_percpu_align(uint64 size, uint64 align);
 
@@ -426,6 +425,23 @@ void    free_percpu(void *ptr);
 
 /** 主动触发空页滞回缓冲收缩，将全系统缓冲空页数降至 target_empty_pages，返回实际回收页数 */
 uint32  alloc_percpu_reclaim(uint32 target_empty_pages);
+
+/**
+ * @brief 为指定逻辑 CPU 核心写入 IA32_GS_BASE MSR 寄存器
+ *
+ * 将该核的 Per-CPU 私有窗口起始虚拟地址写入 GS_BASE_MSR，
+ * 随后内核即可通过 %gs:offset 单指令零偏移换算访问本核 Per-CPU 变量。
+ * 兼容后续 AP 多核上线与 CPU 热插拔场景。
+ *
+ * @param cpu_id 目标逻辑 CPU 编号（须小于 cpu_topo.nr_possible_cpus）
+ */
+static inline void percpu_setup_cpu_gs(uint32 logical_id) {
+    if (logical_id >= cpu_info.nr_possible_cpus) return;
+    uint64 percpu_base = pcpu_cpu_off_to_va(logical_id, 0ULL);
+    asm_wrmsr(GS_BASE_MSR, percpu_base);
+    asm_wrmsr(KERNEL_GS_BASE_MSR, 0);
+}
+
 
 static inline uint64 asm_rdgsbase(void) {
     uint64 gsbase;
@@ -455,3 +471,4 @@ static inline void asm_swapgs(void) {
         : "memory"
     );
 }
+

@@ -1,3 +1,4 @@
+#include "../x64/numa_node.h"
 #include "../x64/cpu.h"
 #include "../x64/msr.h"
 #include "../mm/percpu.h"
@@ -24,22 +25,6 @@
 /** 静态尾目录中需要挂载的最后一页页号（闭区间上界，仅在 STATIC_TAIL_BITS > 0 时有效） */
 #define STATIC_TAIL_LAST_PG ((STATIC_PAGES - (STATIC_TAIL_DIR * PCPU_PAGES_PER_DIR)) - 1U)
 
-/**
- * @brief 为指定逻辑 CPU 核心写入 IA32_GS_BASE MSR 寄存器
- *
- * 将该核的 Per-CPU 私有窗口起始虚拟地址写入 GS_BASE_MSR，
- * 随后内核即可通过 %gs:offset 单指令零偏移换算访问本核 Per-CPU 变量。
- * 兼容后续 AP 多核上线与 CPU 热插拔场景。
- *
- * @param cpu_id 目标逻辑 CPU 编号（须小于 cpu_topo.nr_possible_cpus）
- */
-void percpu_setup_cpu_gs(uint32 logical_id) {
-    if (logical_id >= cpu_info.nr_possible_cpus) return;
-    uint64 percpu_base = pcpu_cpu_off_to_va(logical_id, 0ULL);
-    asm_wrmsr(GS_BASE_MSR, percpu_base);
-    asm_wrmsr(KERNEL_GS_BASE_MSR, 0);
-    this_cpu_write(&percpu_cpu_desc.self,(void*)percpu_base);
-}
 
 
 /**
@@ -102,10 +87,16 @@ boolean percpu_static_init(void) {
     }
 
     /* 3. 将编译期静态 Per-CPU 模板段初值完整拷贝到每个逻辑 CPU 窗口头部（偏移 0） */
+    cpu_core_t *cpu_core = cpu_info.core;
     for (uint32 cpu = 0U; cpu < nr_cpus; cpu++) {
-        asm_mem_cpy((void *)pcpu_cpu_off_to_va(cpu, 0ULL),
-                    (void *)_init_percpu_static_va,
-                    PCPU_STATIC_SIZE);
+        void* percpu_base = per_cpu_ptr(&percpu_cpu_desc,cpu);
+        asm_mem_cpy(percpu_base,(void *)_init_percpu_static_va,PCPU_STATIC_SIZE);
+        cpu_desc_t *cpu_desc = percpu_base;
+        cpu_desc->logical_id = cpu_core[cpu].logical_id;
+        cpu_desc->apic_id = cpu_core[cpu].apic_id;
+        cpu_desc->acpi_proc_id = cpu_core[cpu].acpi_proc_id;
+        cpu_desc->nid = cpu_lid_to_numa_lid(cpu_desc->logical_id);
+        cpu_desc->lint_nmi = cpu_core[cpu].lint_nmi;
     }
 
     /* 4. 配置引导核 BSP（CPU 0）的 IA32_GS_BASE 及偏移 0 处 CCB 自引用指针 */
