@@ -79,10 +79,11 @@ typedef struct{
     uint32      batch;           // 单次填充 / 回流的批量页数
     uint64      alloc_hits;      // 统计：快路径命中次数 (便于性能调优观测)
     uint64      free_hits;       // 统计：快路径回收次数
-} pcp_pageset_t;
+} pageset_t;
 
 
 extern buddy_system_t buddy_system;
+extern pageset_t percpu_pageset;
 
 /**
  * @brief 为 page_t 安全地烙印 NUMA Node ID

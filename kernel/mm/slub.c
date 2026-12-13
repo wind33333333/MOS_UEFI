@@ -4,9 +4,7 @@
 #include "../include/buddy.h"
 #include "printk.h"
 
-PERCPU void *kmem_cache_cpu;         /* SLUB 每核无锁对象池指针 */
-
-
+PERCPU kmem_cache_cpu_t *kmem_cache_cpu;         /* SLUB 每核无锁对象池指针 */
 char kmem_cache_name[] = "kmem_cache";
 kmem_cache_t kmem_cache;
 char *kmalloc_name[KMALLOC_CACHE_SIZE] = {
@@ -68,9 +66,9 @@ void create_cache(char *cache_name, kmem_cache_t *cache, uint32 object_size) {
         // spinlock_init(&cache->node[i].list_lock); // 🌟 架构预留：未来在此处初始化自旋锁
     }
 
-    cache->cpu_slab = (kmem_cache_cpu_t *)alloc_percpu(kmem_cache_cpu_t);
+    cache->cpu_slub = (kmem_cache_cpu_t *)alloc_percpu(kmem_cache_cpu_t);
     for (int i = 0; i < cpu_info.nr_possible_cpus; i++) {
-        kmem_cache_cpu_t *c = per_cpu_ptr(cache->cpu_slab, i);
+        kmem_cache_cpu_t *c = per_cpu_ptr(cache->cpu_slub, i);
         c->freelist = NULL;
         c->page = NULL;
     }
@@ -97,7 +95,7 @@ void *kmem_cache_alloc(kmem_cache_t *cache) {
 
     // preempt_disable();
 
-    kmem_cache_cpu_t *c = this_cpu_ptr(cache->cpu_slab);
+    kmem_cache_cpu_t *c = this_cpu_ptr(cache->cpu_slub);
     void *object = c->freelist;
 
     if (object) {
@@ -159,7 +157,7 @@ int32 kmem_cache_free(kmem_cache_t *cache, void *object) {
         return -1;
     }
 
-    kmem_cache_cpu_t *c = this_cpu_ptr(cache->cpu_slab);
+    kmem_cache_cpu_t *c = this_cpu_ptr(cache->cpu_slub);
 
     if (c->page == object_slub) {
         // 🌟 修复 Bug 2：强制使用 uint64 转换，并同步维护 page_t 级别的 free_list 一致性

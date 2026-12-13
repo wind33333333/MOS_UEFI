@@ -89,9 +89,9 @@ boolean percpu_static_init(void) {
     /* 3. 将编译期静态 Per-CPU 模板段初值完整拷贝到每个逻辑 CPU 窗口头部（偏移 0） */
     cpu_core_t *cpu_core = cpu_info.core;
     for (uint32 cpu = 0U; cpu < nr_cpus; cpu++) {
-        void* percpu_base = per_cpu_ptr(&percpu_cpu_desc,cpu);
-        asm_mem_cpy(percpu_base,(void *)_init_percpu_static_va,PCPU_STATIC_SIZE);
-        cpu_desc_t *cpu_desc = percpu_base;
+        cpu_desc_t *cpu_desc = per_cpu_ptr(&percpu_cpu_desc,cpu);
+        asm_mem_cpy(cpu_desc,(void *)_init_percpu_static_va,PCPU_STATIC_SIZE);
+        cpu_desc->self = cpu_desc;
         cpu_desc->logical_id = cpu_core[cpu].logical_id;
         cpu_desc->apic_id = cpu_core[cpu].apic_id;
         cpu_desc->acpi_proc_id = cpu_core[cpu].acpi_proc_id;

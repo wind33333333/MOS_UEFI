@@ -1,6 +1,7 @@
 #include "pmm.h"
+#include "percpu.h"
 #include "../init/memblock_init.h"
-#include "printk.h"
+#include "buddy.h"
 
 /*
  * 全局阶段标志：启动初期为 FALSE（走 memblock），buddy_system_init 末尾置 TRUE（走 Buddy）。

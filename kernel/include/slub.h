@@ -36,7 +36,7 @@ typedef struct kmem_cache_t {
     uint32 object_per_slub;
 
     // 🌟 每 CPU 私有无锁阵地（由 alloc_percpu 提供支持）
-    kmem_cache_cpu_t *cpu_slab;
+    kmem_cache_cpu_t *cpu_slub;
 
     // 🌟 NUMA 节点级共享后备阵地
     kmem_cache_node_t node[CONFIG_NUMA_NODES];

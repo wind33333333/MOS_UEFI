@@ -7,10 +7,7 @@
 
 buddy_system_t buddy_system;
 
-PERCPU pcp_pageset_t pcp_pageset = {
-    .high = 64,
-    .batch = 32
-};                    /* Buddy Per-CPU 页帧本地缓存 */
+PERCPU pageset_t percpu_pageset = {0};                    /* Buddy Per-CPU 页帧本地缓存 */
 
 // =========================================================================
 // 内部辅助：原子引用计数递减 & 标志位安全重置
@@ -117,7 +114,7 @@ void __buddy_free_locked(numa_zone_t *zone, page_t *page, uint32 order, uint8 ni
 // 核心价值：仅获取 1 次 zone->lock，一次性批发 batch 个单页装入本核链表
 // 前置条件：本地中断已关闭
 // =========================================================================
-static uint32 pcp_refill_batch(pcp_pageset_t *pcp) {
+static uint32 pcp_refill_batch(pageset_t *pcp) {
     uint8 nid = this_cpu_read(&nid);
     numa_zone_t *zone = &buddy_system.zones[nid];
     uint32 target = pcp->batch;
@@ -155,7 +152,7 @@ static uint32 pcp_refill_batch(pcp_pageset_t *pcp) {
 // 核心价值：从链表尾部摘取最“冷”的 count_to_drain 页，仅持锁 1 次批量归还融合
 // 前置条件：本地中断已关闭
 // =========================================================================
-static void pcp_drain_batch(pcp_pageset_t *pcp, uint32 count_to_drain) {
+static void pcp_drain_batch(pageset_t *pcp, uint32 count_to_drain) {
     if (count_to_drain == 0 || pcp->count == 0) return;
     if (count_to_drain > pcp->count) {
         count_to_drain = pcp->count;
@@ -189,7 +186,7 @@ void buddy_pcp_init_cpu(void) {
     uint64 irq_flags;
     local_irq_save(&irq_flags);
 
-    pcp_pageset_t *pcp = this_cpu_ptr(&pcp_pageset);
+    pageset_t *pcp = this_cpu_ptr(&percpu_pageset);
     list_head_init(&pcp->list);
     pcp->count      = 0;
     pcp->alloc_hits = 0;
@@ -218,7 +215,7 @@ void pcp_drain_local(void) {
     uint64 irq_flags;
     local_irq_save(&irq_flags);
 
-    pcp_pageset_t *pcp = this_cpu_ptr(&pcp_pageset);
+    pageset_t *pcp = this_cpu_ptr(&percpu_pageset);
     if (pcp->high > 0 && pcp->count > 0) {
         pcp_drain_batch(pcp, pcp->count);
     }
@@ -250,7 +247,7 @@ page_t *buddy_alloc_pages_node(uint32 order, uint8 target_nid) {
         uint64 irq_flags;
         local_irq_save(&irq_flags);
 
-        pcp_pageset_t *pcp = this_cpu_ptr(&pcp_pageset);
+        pageset_t *pcp = this_cpu_ptr(&percpu_pageset);
 
         if (pcp->high > 0) {
             // 低水位检测：缓存已空，持锁 1 次批量进货 batch 个页
@@ -364,7 +361,7 @@ void buddy_free_pages(page_t *page) {
         uint64 irq_flags;
         local_irq_save(&irq_flags);
 
-        pcp_pageset_t *pcp = this_cpu_ptr(&pcp_pageset);
+        pageset_t *pcp = this_cpu_ptr(&percpu_pageset);
 
         if (pcp->high > 0 && this_cpu_read(&nid) == nid) {
             if (page->flags & ((1ULL << PG_BUDDY) | (1ULL << PG_PCP))) {

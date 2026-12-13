@@ -196,7 +196,6 @@ static void vmemmap_init(void) {
     }
 }
 
-extern pcp_pageset_t pcp_pageset;
 
 // =========================================================================
 // 伙伴系统 NUMA 感知初始化 (锁初始化 + 路由表预计算 + 专用交接引擎)
@@ -290,9 +289,18 @@ void buddy_system_init(void) {
         }
     }
 
+    /* 初始化每个pageset */
+    for (uint32 cpu = 0; cpu < cpu_info.nr_possible_cpus; cpu++) {
+        pageset_t *pageset = per_cpu_ptr(&percpu_pageset,cpu);
+        pageset->high = 64;
+        pageset->batch = 32;
+        list_head_init(&pageset->list);
+    }
+
+
     /* 6. 一行完成 PMM 静态分支门面升级（VMM 与 Per-CPU 自动切到 Buddy） */
     pmm_mark_buddy_ready();
-    list_head_init(&this_cpu_ptr(&pcp_pageset)->list);
+
 
     // 7. 打印各激活 NUMA 节点接管到的空闲内存统计，便于启动期核验
     uint64 total_free_pages = 0;
