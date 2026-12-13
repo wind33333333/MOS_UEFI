@@ -1,7 +1,5 @@
 #pragma once
 #include "moslib.h"
-#include "percpu.h"
-#include "vmm.h"
 
 
 /* =========================================================================
@@ -69,7 +67,6 @@ typedef struct cpu_desc_t {
     uint32               acpi_proc_id;   /* +0x28: ACPI 处理器 UID */
     uint8                nid;            /* +0x2C: 所属本地 NUMA Node ID */
     uint8                lint_nmi;       /* +0x2D: NMI 绑定的 LINT 引脚号 */
-    uint8                _pad[2];        /* +0x2E: 显式补齐至 8 字节边界（结构体共 48 B） */
 } cpu_desc_t;
 
 

@@ -455,5 +455,3 @@ static inline void asm_swapgs(void) {
         : "memory"
     );
 }
-
-extern PERCPU_FIRST pcpu_entry_t pcpu_entry;

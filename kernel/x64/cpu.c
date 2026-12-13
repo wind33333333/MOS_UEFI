@@ -9,6 +9,7 @@
 #include "printk.h"
 #include "time_core.h"
 #include "../mm/percpu.h"
+#include "../sched/task.h"
 
 /* 全局 CPU 拓扑与状态位图统一收口实例 */
 cpu_info_t cpu_info = {0};
@@ -260,22 +261,6 @@ void cpu_desc_init(void) {
 }
 
 
-static inline void per_run_sleep_queue_init() {
-    task_t *idle = kzalloc(sizeof(task_t));
-    idle->id = 0; // 0号任务为系统空闲任务
-    idle->state = TASK_RUNNING;
-    idle->flags = TIF_NEED_RESCHED;
-    idle->weight = NICE_0_LOAD;
-
-    THIS_CCB->idle_task = idle;
-    THIS_CCB->cur_task = idle;
-    THIS_CCB->run_queue.vtime = 0;
-    THIS_CCB->sleep_queue.rb_leftmost = NULL;
-    THIS_CCB->sleep_queue.next_wake_ns = TIME_MAX_NS;
-
-}
-
-
 extern void syscall_entry(void);
 #define EFER_SCE        (1ULL << 0)
 #define RFLAGS_TF       (1ULL << 8)   /* 0x00100: 单步调试陷阱标志 */
@@ -312,11 +297,11 @@ void per_cpu_init(void){
     uint32 logical_id = cpu_aid_to_lid(apic_id);
     percpu_setup_cpu_gs(logical_id);                        //设置bsp核gs基地址
     gdt_tss_init(logical_id);
-    this_cpu_write(&pcpu_entry.hwirq_rsp_top,(uint64)kmalloc(4096*4)+4096*4); //给分配硬件堆栈
+    this_cpu_write(&percpu_cpu_desc.hwirq_rsp_top, (uint64)kmalloc(4096 * 4) + 4096 * 4); //给分配硬件堆栈
     asm_lidt();                                             // 装载 IDTR
     syscall_init();                                         //初始化系统调用
     clockevent_per_cpu_init();                              //设置核心定时器
-    per_run_sleep_queue_init();                             //配置队列
+    idle_task_init();                                       //空闲任务初始化
 
 }
 

@@ -198,7 +198,7 @@ void buddy_pcp_init_cpu(void) {
     // 根据本地 NUMA 节点的物理内存规模自适应计算 batch 水位：
     // 经验公式：每 128MB 内存分配 1 个 batch 额度，钳位在 [8, 64] 之间
     // 例：4GB 节点 -> batch = 32, high = 192 (约 768KB/核)
-    uint8 local_nid = this_cpu_read(&nid);
+    uint8 local_nid = this_cpu_read(&percpu_cpu_desc.nid);
     uint64 node_pages = buddy_system.zones[local_nid].free_pages_count;
     uint32 batch = (uint32)(node_pages >> 15); // node_pages / 32768 (每 128MB 计 1)
     if (batch < PCP_BATCH_MIN) batch = PCP_BATCH_MIN;
@@ -232,7 +232,7 @@ page_t *buddy_alloc_pages_node(uint32 order, uint8 target_nid) {
     if (order > MAX_ORDER) return NULL;
 
     // 1. 推导并归一化目标 NUMA 节点
-    uint8 local_nid = this_cpu_read(&nid);
+    uint8 local_nid = this_cpu_read(&percpu_cpu_desc.nid);
     if (local_nid >= buddy_system.active_nodes) {
         local_nid = 0;
     }

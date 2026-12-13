@@ -125,8 +125,6 @@ void kernel_init(void) {
     kpage_table_init();                                         //初始化正式内核页表
     percpu_static_init();                                       //percpu静态区初始化
     cpu_desc_init();                                            //把cpu核心信息加载到percpu静态区
-
-
     buddy_system_init();                                        //初始化伙伴系统
     slub_init();                                                //初始化slub内存分配器
     vmalloc_init();                                             //初始化vmalloc
@@ -159,7 +157,7 @@ void kernel_init(void) {
     user_task = create_user_task(user_test_payload);
     enqueue_task_eevdf(user_task);
 
-    idle1_task();
+    _idle_task();
 
     bus_init();                                                 //总线初始化
     ap_init();                                                  //初始化ap核

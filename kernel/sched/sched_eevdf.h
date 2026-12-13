@@ -8,6 +8,7 @@ typedef struct run_queue_t {
     uint64    vtime;            /* 当前运行队列的虚拟时钟基准 (V) */
 } run_queue_t;
 
+extern run_queue_t  run_queue;
 
 void enqueue_task_eevdf(task_t *task);
 void dequeue_task_eevdf(task_t *task);
