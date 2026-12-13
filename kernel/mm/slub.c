@@ -110,7 +110,7 @@ void *kmem_cache_alloc(kmem_cache_t *cache) {
         return object;
     }
 
-    uint8 current_nid = this_cpu_read(&nid);
+    uint8 current_nid = this_cpu_read(&percpu_cpu_desc.nid);
     kmem_cache_node_t *n = &cache->node[current_nid];
     page_t *new_page = NULL;
 

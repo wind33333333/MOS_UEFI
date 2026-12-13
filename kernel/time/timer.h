@@ -10,7 +10,7 @@ typedef struct sleep_queue_t {
     uint64     next_wake_ns;    /* 下一次最近唤醒绝对时间戳 (纳秒) */
 } sleep_queue_t;
 
-extern sleep_queue_t  sleep_queue;
+extern sleep_queue_t  percpu_sleep_queue;
 
 // 任务微秒休眠
 void ksleep_us(uint64 delay_us);

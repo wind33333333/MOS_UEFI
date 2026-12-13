@@ -1,5 +1,5 @@
-#include "cpu.h"
-#include "msr.h"
+#include "../x64/cpu.h"
+#include "../x64/msr.h"
 #include "../mm/percpu.h"
 #include "printk.h"
 

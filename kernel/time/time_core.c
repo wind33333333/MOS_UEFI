@@ -14,9 +14,9 @@ typedef enum {
     CPU_STATE_PANIC             /* 核心已崩溃停机 */
 } cpu_state_t;
 
-PERCPU cpu_state_t     state;                  /* 当前核心运行状态 */
-PERCPU clockevent_t   *active_ce;              /* 本核当前激活的时钟事件设备 */
-PERCPU uint64          next_deadline_ns;       /* 下一次定时中断到期时间 (纳秒) */
+PERCPU cpu_state_t     percpu_state;                  /* 当前核心运行状态 */
+PERCPU clockevent_t    *percpu_active_ce;              /* 本核当前激活的时钟事件设备 */
+PERCPU uint64          percpu_next_deadline_ns;       /* 下一次定时中断到期时间 (纳秒) */
 
 timekeeper_t   g_timekeeper;
 static clocksource_t *g_cs_list[8];
@@ -147,8 +147,9 @@ void clocksource_register(clocksource_t *cs) {
 
 //重设定时器
 void reprogram_clockevent(uint64 target_ns) {
-    THIS_CCB->next_deadline_ns = target_ns;
-    THIS_CCB->active_ce->set_next_event(THIS_CCB->active_ce, target_ns);
+    this_cpu_write(&percpu_next_deadline_ns,target_ns);
+    clockevent_t *ce = this_cpu_ptr(percpu_active_ce);
+    ce->set_next_event(ce,target_ns);
 }
 
 
@@ -156,7 +157,8 @@ void reprogram_clockevent(uint64 target_ns) {
 // 运行时动态切换当前 CPU 核心的硬件定时器 (不断档交接闹钟！)
 // =========================================================================
 boolean clockevent_switch(clockevent_t *new_ce) {
-    if (new_ce == NULL || new_ce == THIS_CCB->active_ce) {
+    clockevent_t *active_ce = this_cpu_ptr(percpu_active_ce);
+    if (new_ce == NULL || new_ce == active_ce) {
         return FALSE;
     }
 
@@ -164,12 +166,12 @@ boolean clockevent_switch(clockevent_t *new_ce) {
     local_irq_save(&flags);
 
     // 1. 先关停旧定时器的硬件计数器与中断掩码，防止切完后产生幽灵中断
-    if (THIS_CCB->active_ce != NULL) {
-        THIS_CCB->active_ce->stop_hw(THIS_CCB->active_ce);
+    if (active_ce != NULL) {
+        active_ce->stop_hw(active_ce);
     }
 
     // 2. 切换指针并初始化新定时器的硬件寄存器
-    THIS_CCB->active_ce = new_ce;
+    active_ce = new_ce;
     new_ce->init_hw(new_ce);
 
     // 3. 🌟 绝对时间架构的终极体现：只传目标和快照！
@@ -180,7 +182,7 @@ boolean clockevent_switch(clockevent_t *new_ce) {
     //new_ce->set_next_event(new_ce, target_ns);
 
     local_irq_restore(flags);
-    PR_INFO("Core:%d Switch Timer:%s\n", THIS_CCB->logical_id, new_ce->name);
+    PR_INFO("Core:%d Switch Timer:%s\n", this_cpu_read(&percpu_cpu_desc.logical_id), new_ce->name);
     return TRUE;
 }
 

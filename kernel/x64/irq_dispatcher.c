@@ -5,8 +5,8 @@
 #include "../mm/percpu.h"
 #include "errno.h"
 
-PERCPU irq_desc_t      irq_table[223];         /* 外部中断向量路由表 (向量 32..254，共 223 项) */
-PERCPU uint32          irq_lock;               /* 中断路由表自旋锁 */
+PERCPU irq_desc_t      percpu_irq_table[223];         /* 外部中断向量路由表 (向量 32..254，共 223 项) */
+PERCPU uint32          percpu_irq_lock;               /* 中断路由表自旋锁 */
 
 
 irq_override_info_t irq_override_info = {0};
@@ -20,14 +20,13 @@ void c_irq_dispatcher(cpu_registers_t *regs) {
     uint64 irq_no = regs->no - 32;
 
     // 3. 🌟 O(1) 极速本地查表 (全程在本地 L1 Cache 内完成)
-    irq_desc_t *irq_desc = &this_ccb()->irq_table[irq_no];
+    irq_desc_t *irq_desc = this_cpu_ptr(&percpu_irq_table[irq_no]);
 
     if (irq_desc->handler != NULL) {
         // 传递 regs 和 驱动注册时的私有 dev_id (如网卡对象指针)
         irq_desc->handler(regs, irq_desc->dev_id);
     } else {
-        color_printk(YELLOW, BLACK, "CPU %d Unhandled Vector: %ld\n",
-                     THIS_CCB->logical_id, irq_no);
+        color_printk(YELLOW, BLACK, "CPU %d Unhandled Vector: %ld\n",this_cpu_read(&percpu_cpu_desc.logical_id), irq_no);
     }
 
     // 4. 发送 EOI，解除 APIC 锁定
@@ -49,29 +48,26 @@ int32 register_irq(uint32 target_cpu_id, int32 vector, irq_handler_f handler, vo
     // 1. 参数合法性校验
     if (vector < 32 || vector >= 256 || target_cpu_id >= cpu_info.nr_possible_cpus) return -EINVAL;
 
-    // 2. 获取目标 CPU 的控制块指针 (核心：跨 CPU 寻址！)
-    cpu_desc_t *target_cpu = cpu_lid_by_ccb(target_cpu_id);
-    if (!target_cpu) return -ENODEV;
-
     // 3. 计算在 target_cpu->irq_table 中的实际索引 (0 ~ 223)
     uint32 irq_index = vector - 32;
 
     // 4. 🌟 跨核修改防护：获取目标 CPU 中断表的自旋锁 (保存中断状态)
     uint64 flags;
-    spin_lock_irqsave(&target_cpu->irq_lock, &flags);
+    uint32 *irq_lock = per_cpu_ptr(&percpu_irq_lock,target_cpu_id);
+    spin_lock_irqsave(irq_lock, &flags);
 
-    irq_desc_t *desc = &target_cpu->irq_table[irq_index];
+    irq_desc_t *desc = per_cpu_ptr(&percpu_irq_table[irq_index],target_cpu_id);
 
     // ★ 防火墙 1：不准在没买过的地皮上盖房！
     if (desc->state == IRQ_STATE_FREE && vector < 0xE0) {
-        spin_unlock_irqrestore(&target_cpu->irq_lock, flags);
+        spin_unlock_irqrestore(irq_lock, flags);
         PR_ERROR("CPU %u IRQ %d is NOT allocated!\n", target_cpu_id, vector);
         return -EPERM;
     }
 
     // ★ 防火墙 2：不准在已经盖好房子的地皮上重复盖房！
     if (desc->state == IRQ_STATE_REGISTERED && vector < 0xE0) {
-        spin_unlock_irqrestore(&target_cpu->irq_lock, flags);
+        spin_unlock_irqrestore(irq_lock, flags);
         PR_ERROR("CPU %u IRQ %d is already registered to %s!\n", target_cpu_id, vector, desc->name);
         return -EBUSY;
     }
@@ -84,7 +80,7 @@ int32 register_irq(uint32 target_cpu_id, int32 vector, irq_handler_f handler, vo
     desc->state = IRQ_STATE_REGISTERED;
 
     // 6. 释放锁
-    spin_unlock_irqrestore(&target_cpu->irq_lock, flags);
+    spin_unlock_irqrestore(irq_lock, flags);
 
     return 0;
 }
@@ -100,21 +96,18 @@ int32 unregister_irq(uint32 target_cpu_id, int32 vector, void *dev_id) {
     // 1. 参数合法性校验
     if (vector < 32 || vector >= 256 || target_cpu_id >= cpu_info.nr_possible_cpus) return -EINVAL;
 
-    // 2. 获取目标 CPU 的控制块指针 (核心：跨 CPU 寻址！)
-    cpu_desc_t *target_cpu = cpu_lid_by_ccb(target_cpu_id);
-    if (!target_cpu) return -ENODEV;
-
     uint32 irq_index = vector - 32;
     uint64 flags;
 
     // 3. 🌟 跨核修改防护：获取目标 CPU 中断表的自旋锁，并关中断
-    spin_lock_irqsave(&target_cpu->irq_lock, &flags);
+    uint32 *irq_lock = per_cpu_ptr(&percpu_irq_lock,target_cpu_id);
+    spin_lock_irqsave(irq_lock, &flags);
 
-    irq_desc_t *desc = &target_cpu->irq_table[irq_index];
+    irq_desc_t *desc = per_cpu_ptr(&percpu_irq_table[irq_index],target_cpu_id);
 
     // ★ 校验 1：确保这块地皮确实盖了房子
     if (desc->state != IRQ_STATE_REGISTERED) {
-        spin_unlock_irqrestore(&target_cpu->irq_lock, flags);
+        spin_unlock_irqrestore(irq_lock, flags);
         PR_ERROR("CPU %u IRQ %d is not registered!\n", target_cpu_id, vector);
         return -EINVAL;
     }
@@ -122,7 +115,7 @@ int32 unregister_irq(uint32 target_cpu_id, int32 vector, void *dev_id) {
     // ★ 校验 2：安全凭证（dev_id）必须匹配！
     // 杜绝恶意驱动 A 去强行卸载驱动 B 注册的中断
     if (desc->dev_id != dev_id) {
-        spin_unlock_irqrestore(&target_cpu->irq_lock, flags);
+        spin_unlock_irqrestore(irq_lock, flags);
         PR_ERROR("Dev ID mismatch! You don't own CPU %u IRQ %d!\n", target_cpu_id, vector);
         return -EPERM;
     }
@@ -140,7 +133,7 @@ int32 unregister_irq(uint32 target_cpu_id, int32 vector, void *dev_id) {
     desc->name    = NULL;
 
     // 5. 释放锁
-    spin_unlock_irqrestore(&target_cpu->irq_lock, flags);
+    spin_unlock_irqrestore(irq_lock, flags);
 
     return 0;
 }
@@ -157,14 +150,12 @@ int32 unregister_irq(uint32 target_cpu_id, int32 vector, void *dev_id) {
 int32 alloc_irq_vector(uint32 target_cpu_id, uint32 count, uint32 align, irq_alloc_strategy_t strategy) {
     if (count == 0 || align == 0 || target_cpu_id >= cpu_info.nr_possible_cpus) return -EINVAL;
 
-    cpu_desc_t *target_cpu = cpu_lid_by_ccb(target_cpu_id);
-    if (!target_cpu) return -ENODEV;
-
     int32 allocated_base = -1;
     uint64 flags;
 
     // 🌟 跨核分配防护：必须获取目标 CPU 的 IRQ 表锁
-    spin_lock_irqsave(&target_cpu->irq_lock, &flags);
+    uint32 *irq_lock = per_cpu_ptr(&percpu_irq_lock,target_cpu_id);
+    spin_lock_irqsave(irq_lock, &flags);
 
     // 提前计算好搜索的理论上下界
     int32 upper_bound = IRQ_DYNAMIC_FAST_LIMIT - count + 1;
@@ -190,13 +181,15 @@ int32 alloc_irq_vector(uint32 target_cpu_id, uint32 count, uint32 align, irq_all
     // 核心遍历逻辑 (完全合并，且消灭了 v % align != 0 的判断！)
     // 这里的循环条件利用了三元运算符，优雅兼容向上和向下双向遍历
     // =========================================================
+    irq_desc_t *irq_table = per_cpu_ptr(&percpu_irq_table[0],target_cpu_id);
+
     for (int32 v = start; (step > 0) ? (v <= limit) : (v >= limit); v += step) {
 
         boolean available = TRUE;
 
         // 检查这连续的 count 个位置是否全为 FREE
         for (uint32 i = 0; i < count; i++) {
-            if (target_cpu->irq_table[(v + i) - 32].state != IRQ_STATE_FREE) {
+            if (irq_table[(v + i) - 32].state != IRQ_STATE_FREE) {
                 available = FALSE;
                 break;
             }
@@ -212,11 +205,11 @@ int32 alloc_irq_vector(uint32 target_cpu_id, uint32 count, uint32 align, irq_all
     if (allocated_base != -1) {
         for (uint32 i = 0; i < count; i++) {
             // 状态变为 ALLOCATED（已被地主买下，但还没调用 register_irq 盖房子）
-            target_cpu->irq_table[(allocated_base + i) - 32].state = IRQ_STATE_ALLOCATED;
+            irq_table[(allocated_base + i) - 32].state = IRQ_STATE_ALLOCATED;
         }
     }
 
-    spin_unlock_irqrestore(&target_cpu->irq_lock, flags);
+    spin_unlock_irqrestore(irq_lock, flags);
 
     return (allocated_base != -1) ? allocated_base : -ENOSPC; // 空间不足
 }
@@ -234,18 +227,17 @@ int32 free_irq_vector(uint32 target_cpu_id, int32 base_vector, uint32 count) {
         return -EINVAL;
         }
 
-    cpu_desc_t *target_cpu = cpu_lid_by_ccb(target_cpu_id);
-    if (!target_cpu) return -ENODEV;
-
     uint64 flags;
-    spin_lock_irqsave(&target_cpu->irq_lock, &flags);
+    uint32 *irq_lock = per_cpu_ptr(&percpu_irq_lock,target_cpu_id);
+    spin_lock_irqsave(&irq_lock, &flags);
 
     // 严格安全校验：确保要释放的向量当前处于 ALLOCATED 状态
     // 如果处于 REGISTERED 状态，说明驱动还没调用 unregister_irq 卸载函数！
+    irq_desc_t *irq_table = per_cpu_ptr(&percpu_irq_table[0],target_cpu_id);
     for (uint32 i = 0; i < count; i++) {
-        irq_desc_t *desc = &target_cpu->irq_table[(base_vector + i) - 32];
+        irq_desc_t *desc = &irq_table[(base_vector + i) - 32];
         if (desc->state == IRQ_STATE_REGISTERED) {
-            spin_unlock_irqrestore(&target_cpu->irq_lock, flags);
+            spin_unlock_irqrestore(irq_lock, flags);
             PR_ERROR("CPU %u Vector %d is still REGISTERED! Call unregister_irq first.\n",
                      target_cpu_id, base_vector + i);
             return -EBUSY;
@@ -254,14 +246,14 @@ int32 free_irq_vector(uint32 target_cpu_id, int32 base_vector, uint32 count) {
 
     // 安全通过，彻底清空并归还状态
     for (uint32 i = 0; i < count; i++) {
-        irq_desc_t *desc = &target_cpu->irq_table[(base_vector + i) - 32];
+        irq_desc_t *desc = &irq_table[(base_vector + i) - 32];
         desc->handler = NULL;
         desc->dev_id  = NULL;
         desc->name    = NULL;
         desc->state = IRQ_STATE_FREE;
     }
 
-    spin_unlock_irqrestore(&target_cpu->irq_lock, flags);
+    spin_unlock_irqrestore(irq_lock, flags);
     return 0;
 }
 

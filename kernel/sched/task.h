@@ -49,10 +49,13 @@ typedef struct task_t{
     vm_space_t vm_space;
 }task_t;
 
+extern task_t  *percpu_cur_task;               /* 当前正在本核运行的任务 */
+extern task_t  *percpu_idle_task;              /* 本核兜底空闲任务 (idle) */
 
 // 任务创建与属性管理
 task_t* create_kernel_task(void (*entry_point)(void), uint64 arg);
 task_t* create_user_task(void *user_entry);
 void set_task_weight(task_t *task, uint64 new_weight);
 void set_task_time_slice(task_t *task, uint64 new_slice_ns);
+void idle_task(void);
 void idle_task_init();

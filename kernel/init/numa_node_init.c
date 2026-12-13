@@ -1,6 +1,6 @@
 #include "../init/acpi_init.h"
-#include "cpu.h"
-#include "../init/memblock_init.h"
+#include "../x64/cpu.h"
+#include "memblock_init.h"
 #include "printk.h"
 #include "../include/slub.h"
 

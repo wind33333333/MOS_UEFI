@@ -1,20 +1,22 @@
 #include "../time/timer.h"
+#include "../x64/cpu.h"
+#include "../x64/irq_dispatcher.h"
 #include "time_core.h"
 #include "../sched/sched.h"
 #include "../sched/task.h"
 #include "../mm/percpu.h"
 
-PERCPU uint64  timer_ticks;            /* Local APIC Timer 累计滴答数 */
-PERCPU uint64  interrupt_count;        /* 本核累计响应中断次数 */
-PERCPU sleep_queue_t  sleep_queue = {0};            /* 睡眠定时队列 */
+PERCPU uint64  percpu_timer_ticks;            /* Local APIC Timer 累计滴答数 */
+PERCPU uint64  percpu_interrupt_count;        /* 本核累计响应中断次数 */
+PERCPU sleep_queue_t  percpu_sleep_queue = {0};            /* 睡眠定时队列 */
 
 void ksleep_us(uint64 delay_us) {
     uint64 flags;
     local_irq_save(&flags);
 
     uint64 cur_ns = get_uptime_ns();
-    task_t *cur_task = THIS_CCB->cur_task;
-    sleep_queue_t *sleep_queue = &this_ccb()->sleep_queue;
+    task_t *cur_task = this_cpu_read(&percpu_cur_task);
+    sleep_queue_t *sleep_queue = this_cpu_ptr(&percpu_sleep_queue);
 
     // 1. 记账
     uint64 wake_ns = cur_ns + (delay_us * 1000ULL);
@@ -63,7 +65,7 @@ int64 sys_ksleep_us(cpu_registers_t *regs) {
  */
 void reprogram_timer_for_next_event(uint64 cur_ns) {
     // 1. 获取定时器睡眠树的最早到期时间
-    uint64 sleep_deadline = THIS_CCB->sleep_queue.next_wake_ns;
+    uint64 sleep_deadline = this_cpu_read(&percpu_sleep_queue.next_wake_ns);
 
     // 2. 🌟 优雅解耦：直接向调度器索取时间片物理死线，绝不触碰 EEVDF 内部逻辑！
     uint64 sched_deadline = sched_get_slice_deadline(cur_ns);

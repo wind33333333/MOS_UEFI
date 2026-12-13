@@ -1,7 +1,7 @@
 #include "acpi_init.h"
 #include "memblock_init.h"
 #include "moslib.h"
-#include "msr.h"
+#include "../x64/msr.h"
 #include "printk.h"
 #include "../x64/cpu.h"
 

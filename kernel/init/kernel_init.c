@@ -3,7 +3,6 @@
 #include "vmm_init.h"
 #include "buddy_init.h"
 #include "slub_init.h"
-#include "cpu_init.h"
 #include "kpt_init.h"
 #include "vmalloc_init.h"
 #include "uefi_init.h"
@@ -16,8 +15,6 @@
 #include "../x64/apic_time.h"
 #include "../include/bus.h"
 #include "intr_init.h"
-#include "buddy.h"
-#include "slub.h"
 #include "../include/ioapic.h"
 #include "../drivers/hpet/hpet.h"
 #include "../time/time_core.h"
@@ -157,7 +154,7 @@ void kernel_init(void) {
     user_task = create_user_task(user_test_payload);
     enqueue_task_eevdf(user_task);
 
-    _idle_task();
+    idle_task();
 
     bus_init();                                                 //总线初始化
     ap_init();                                                  //初始化ap核

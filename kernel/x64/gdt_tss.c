@@ -1,7 +1,6 @@
 #include "gdt_tss.h"
 #include "cpu.h"
 #include "slub.h"
-#include "vmalloc.h"
 #include "../mm/percpu.h"
 
 // 1. 基础段类型 (统一，没必要区分32/64)
@@ -32,7 +31,7 @@
 
 
 /* --- 硬件描述符区 (按 64 字节缓存行独立对齐) --- */
-PERCPU_ALIGNED(64) gdt_t  gdt = {
+PERCPU_ALIGNED(64) gdt_t  percpu_gdt = {
     .null_desc = 0,
     .kernel_code64_desc = KERNEL_CODE64_DESC,
     .kernel_data_desc = KERNEL_DATA_DESC,
@@ -42,7 +41,7 @@ PERCPU_ALIGNED(64) gdt_t  gdt = {
     .tss_desc = 0
 }; /* 本核独立 GDT 表 */
 
-PERCPU_ALIGNED(64) tss_t  tss; /* 本核独立 TSS (含 RSP0 / IST 栈) */
+PERCPU_ALIGNED(64) tss_t  percpu_tss = {0}; /* 本核独立 TSS (含 RSP0 / IST 栈) */
 
 
 /**

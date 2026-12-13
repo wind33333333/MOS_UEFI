@@ -1,5 +1,5 @@
 #include "apic_time.h"
-#include "../x64/cpu.h"
+#include "irq_dispatcher.h"
 #include "msr.h"
 #include "../time/time_core.h"
 

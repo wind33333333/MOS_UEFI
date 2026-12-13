@@ -2,11 +2,11 @@
 #include "slub.h"
 #include "sched.h"
 #include "sched_eevdf.h"
-#include "timer.h"
+#include "../time/timer.h"
 #include "../mm/percpu.h"
 
-PERCPU struct task_t  *cur_task;               /* 当前正在本核运行的任务 */
-PERCPU struct task_t  *idle_task;              /* 本核兜底空闲任务 (idle) */
+PERCPU task_t  *percpu_cur_task;               /* 当前正在本核运行的任务 */
+PERCPU task_t  *percpu_idle_task;              /* 本核兜底空闲任务 (idle) */
 
 // 外部汇编函数声明
 void ret_from_fork();
@@ -65,7 +65,7 @@ task_t* create_kernel_task(void (*entry_point)(void), uint64 arg) {
     new_task->time_slice = 10000000ULL;        // 10ms 基础配额
 
     // 严厉打击“出生特权”：虚拟时间直接对齐当前系统 Vtime
-    new_task->v_eligible = this_cpu_read(&run_queue.vtime);
+    new_task->v_eligible = this_cpu_read(&percpu_run_queue.vtime);
 
     new_task->v_deadline = 0;                  // 留给 enqueue 时计算
     new_task->min_v_deadline = 0;              // 留给 enqueue 时计算
@@ -154,7 +154,7 @@ task_t* create_user_task(void *user_entry) {
     new_task->weight = NICE_0_LOAD;
     calc_task_wmult(new_task);
     new_task->time_slice = 10000000ULL;
-    new_task->v_eligible = this_cpu_read(&run_queue.vtime);
+    new_task->v_eligible = this_cpu_read(&percpu_run_queue.vtime);
     new_task->v_deadline = 0;
     new_task->min_v_deadline = 0;
     new_task->last_update_time = 0;
@@ -196,7 +196,7 @@ void set_task_weight(task_t *task, uint64 new_weight) {
     // 5. 抢占裁决：如果你修改的是当前正在 CPU 上跑的任务
     // 比如它的权重被降低了，那我们有理由怀疑此时树上可能存在比它更渴望 CPU 的任务。
     // 贴上抢占便签，强制它在下次中断退出时交出麦克风，走一遍 EEVDF 的 pick_next 裁决。
-    if (task == this_cpu_read(&cur_task)) {
+    if (task == this_cpu_read(&percpu_cur_task)) {
         task->flags |= TIF_NEED_RESCHED;
     }
 
@@ -229,7 +229,7 @@ void set_task_time_slice(task_t *task, uint64 new_slice_ns) {
         enqueue_task_eevdf(task);
     }
 
-    if (task == this_cpu_read(&cur_task)) {
+    if (task == this_cpu_read(&percpu_cur_task)) {
         task->flags |= TIF_NEED_RESCHED;
     }
 
@@ -237,13 +237,13 @@ void set_task_time_slice(task_t *task, uint64 new_slice_ns) {
 }
 
 
-void _idle_task(void) {
+void idle_task(void) {
     while(TRUE) {
         // 1. 关中断：锁死物理大门，防止在判断期间有中断闯入！
         asm_cli();
 
         // 2. 检查是否有任务需要抢占
-        if (this_cpu_read(&cur_task->flags) & TIF_NEED_RESCHED) {
+        if (this_cpu_read(&percpu_cur_task->flags) & TIF_NEED_RESCHED) {
             // 如果有，赶紧开中断，并交出 CPU
             asm_sti();
             schedule();
@@ -267,9 +267,9 @@ void idle_task_init() {
     idle->weight = NICE_0_LOAD;
 
     this_cpu_write(&idle,idle);
-    this_cpu_write(&cur_task,idle);
-    this_cpu_write(&run_queue.vtime,0);
-    this_cpu_write(&sleep_queue.rb_leftmost,NULL);
-    this_cpu_write(&sleep_queue.next_wake_ns,TIME_MAX_NS);
+    this_cpu_write(&percpu_cur_task,idle);
+    this_cpu_write(&percpu_run_queue.vtime,0);
+    this_cpu_write(&percpu_sleep_queue.rb_leftmost,NULL);
+    this_cpu_write(&percpu_sleep_queue.next_wake_ns,TIME_MAX_NS);
 
 }

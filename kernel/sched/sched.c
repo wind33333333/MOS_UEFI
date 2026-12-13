@@ -1,9 +1,11 @@
 #include "../sched/sched.h"
+#include "../x64/cpu.h"
+#include "../x64/gdt_tss.h"
 #include "../time/timer.h"
 #include "../sched/sched_eevdf.h"
 #include "../mm/percpu.h"
 
-PERCPU uint64          context_switches;       /* 本核累计上下文切换次数 */
+PERCPU uint64          percpu_context_switches;       /* 本核累计上下文切换次数 */
 
 void context_switch(uint64 *prev_rsp, uint64 *next_rsp);
 
@@ -17,7 +19,7 @@ void schedule() {
 
     uint64 cur_ns = get_uptime_ns();
 
-    task_t *prev = THIS_CCB->cur_task;
+    task_t *prev = this_cpu_read(&percpu_cur_task);
 
     // 1. 结清前一个任务的时间账单
     update_cur_task_eevdf(cur_ns);
@@ -33,14 +35,14 @@ void schedule() {
     // 3. 选出下一个天命之子
     task_t *next = pick_next_task_eevdf();
     if (!next) {
-        next = THIS_CCB->idle_task;
+        next = this_cpu_read(&percpu_idle_task);
     } else {
         dequeue_task_eevdf(next); // 离开就绪队列，独占 CPU
     }
 
     next->state = TASK_RUNNING;
     next->last_update_time = cur_ns;
-    THIS_CCB->cur_task = next;
+    this_cpu_write(&percpu_cur_task,next);
 
     // 🌟 1. 切换页表 (CR3)
     if (next->vm_space.cr3_root != 0 && next->vm_space.cr3_root != asm_get_cr3()) {
@@ -49,8 +51,8 @@ void schedule() {
 
     // 🌟 2. 刷新当前 CPU 核心的 TSS RSP0，防止 Ring 3 中断切栈时踩踏
     if (next->kernel_rsp_top != 0) {
-        THIS_CCB->tss.rsp0 = next->kernel_rsp_top;
-        THIS_CCB->kernel_rsp_top = next->kernel_rsp_top; // 供 syscall 汇编快速取用
+        this_cpu_write(&percpu_tss.rsp0,next->kernel_rsp_top);
+        this_cpu_write(&percpu_cpu_desc.kernel_rsp_top,next->kernel_rsp_top);// 供 syscall 汇编快速取用
     }
 
     // ========================================================
@@ -70,7 +72,7 @@ void schedule() {
 
 void check_and_schedule() {
     // 如果当前任务被贴了“换人”的条子
-    task_t *cur_task = THIS_CCB->cur_task;
+    task_t *cur_task = this_cpu_read(&percpu_cur_task);
     if (cur_task->flags & TIF_NEED_RESCHED) {
         cur_task->flags &= ~TIF_NEED_RESCHED; // 撕掉条子
 
