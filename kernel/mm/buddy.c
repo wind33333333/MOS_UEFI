@@ -115,7 +115,7 @@ void __buddy_free_locked(numa_zone_t *zone, page_t *page, uint32 order, uint8 ni
 // 前置条件：本地中断已关闭
 // =========================================================================
 static uint32 pcp_refill_batch(pageset_t *pcp) {
-    uint8 nid = this_cpu_read(&nid);
+    uint8 nid = this_cpu_read(&percpu_cpu_desc.nid);
     numa_zone_t *zone = &buddy_system.zones[nid];
     uint32 target = pcp->batch;
     uint32 harvested = 0;
@@ -158,7 +158,7 @@ static void pcp_drain_batch(pageset_t *pcp, uint32 count_to_drain) {
         count_to_drain = pcp->count;
     }
 
-    uint8 nid = this_cpu_read(&nid);
+    uint8 nid = this_cpu_read(&percpu_cpu_desc.nid);
     numa_zone_t *zone = &buddy_system.zones[nid];
 
     spin_lock(&zone->lock);
@@ -363,7 +363,7 @@ void buddy_free_pages(page_t *page) {
 
         pageset_t *pcp = this_cpu_ptr(&percpu_pageset);
 
-        if (pcp->high > 0 && this_cpu_read(&nid) == nid) {
+        if (pcp->high > 0 && this_cpu_read(&percpu_cpu_desc.nid) == nid) {
             if (page->flags & ((1ULL << PG_BUDDY) | (1ULL << PG_PCP))) {
                 local_irq_restore(irq_flags);
                 PR_ERROR("PMM PANIC: Double free detected in PCP! page=%p\n", page);

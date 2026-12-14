@@ -2,7 +2,6 @@
 #include "memblock_init.h"
 #include "vmm_init.h"
 #include "buddy_init.h"
-#include "slub_init.h"
 #include "kpt_init.h"
 #include "vmalloc_init.h"
 #include "uefi_init.h"
@@ -123,6 +122,11 @@ void kernel_init(void) {
     percpu_static_init();                                       //percpu静态区初始化
     buddy_system_init();                                        //初始化伙伴系统
     slub_init();                                                //初始化slub内存分配器
+
+    uint64 *ptr8 = kmalloc(8);
+    *ptr8 = 0xDEADBEEF;
+    kfree(ptr8);
+
     vmalloc_init();                                             //初始化vmalloc
     per_cpu_init();                                             //加载cpu资源
     apic_table_init();                                          //apic表初始化

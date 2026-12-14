@@ -4,238 +4,447 @@
 #include "../include/buddy.h"
 #include "printk.h"
 
-PERCPU kmem_cache_cpu_t *kmem_cache_cpu;         /* SLUB 每核无锁对象池指针 */
-char kmem_cache_name[] = "kmem_cache";
-kmem_cache_t kmem_cache;
-char *kmalloc_name[KMALLOC_CACHE_SIZE] = {
-    "kmalloc-8", "kmalloc-16", "kmalloc-32", "kmalloc-64", "kmalloc-128",
-    "kmalloc-256", "kmalloc-512", "kmalloc-1k", "kmalloc-2k", "kmalloc-4k",
-    "kmalloc-8k", "kmalloc-16k", "kmalloc-32k", "kmalloc-64k", "kmalloc-128k",
-    "kmalloc-256k", "kmalloc-512k", "kmalloc-1m"
+/* =========================================================================
+ * 0. 内置 9 档通用 kmalloc 缓存池（8 B ~ 2 KB，全系纯 order=0 单 4 KB 页）
+ * ========================================================================= */
+
+/** 静态控制块数组，彻底消除根级 kmem_cache 自举依赖 */
+kmem_cache_t kmalloc_cache[KMALLOC_CACHE_SIZE];
+
+const char *kmalloc_name[KMALLOC_CACHE_SIZE] = {
+    "kmalloc-8b",  "kmalloc-16b",  "kmalloc-32b",  "kmalloc-64b", "kmalloc-128b",
+    "kmalloc-256b","kmalloc-512b", "kmalloc-1kb",  "kmalloc-2kb"
 };
-kmem_cache_t *kmalloc_cache[KMALLOC_CACHE_SIZE];
 
-static inline void *page_to_va(page_t *page) { return pa_to_va(page_to_pa(page)); }
-static inline page_t *va_to_page(void *va) { return pa_to_page(va_to_pa(va)); }
+/* =========================================================================
+ * 1. 内部辅助原语
+ * ========================================================================= */
 
+static inline void   *page_to_va(page_t *page) { return pa_to_va(page_to_pa(page)); }
+static inline page_t *va_to_page(void *va)     { return pa_to_page(va_to_pa(va)); }
+
+/**
+ * @brief 将请求对象大小向上取整至 >= 8 B 的最小 2 次幂
+ *
+ * 利用硬件 asm_lzcnt 单指令计算上取整 2 次幂，无分支循环开销。
+ *
+ * @param object_size 原始对象字节数（1 .. 2048）
+ * @return uint32     对齐后的对象步长（8, 16, 32, ..., 2048）
+ */
 static inline uint32 object_size_align(uint32 object_size) {
-    if (object_size <= 8) return 8;
-    --object_size;
-    object_size |= object_size >> 1;
-    object_size |= object_size >> 2;
-    object_size |= object_size >> 4;
-    object_size |= object_size >> 8;
-    object_size |= object_size >> 16;
-    return ++object_size;
+    if (object_size <= 8U) return 8U;
+    return 1U << (32U - (uint32)asm_lzcnt((uint64)(object_size - 1U) << 32));
 }
 
-static inline uint32 object_size_order(uint32 object_size) {
-    if (object_size <= 1024) return 0;
-    object_size >>= 10;
-    uint32 order = 0;
-    while (object_size >= 1) {
-        order++;
-        object_size >>= 1;
-    }
-    return order;
-}
-
-// 🌟 修复 Bug 1：强制使用 uint64，彻底切断指针强转截断的隐患
-static inline void free_list_init(void *start_ptr, uint32 obj_size, uint32 count) {
+/**
+ * @brief 将一整张 4 KB 页按 obj_size 步长串联成嵌入式单向空闲链表
+ *
+ * 每个空闲对象的前 8 字节存放下一个空闲对象的线性地址，最后一个对象写 0 (NULL)。
+ *
+ * @param start_ptr 4 KB 页起始线性地址
+ * @param obj_size  单个对象步长（>= 8 B）
+ * @param obj_count 本页总对象数量（>= 2）
+ */
+static inline void free_list_init(void *start_ptr, uint32 obj_size, uint32 obj_count) {
     char *cur = (char *)start_ptr;
-    for (uint32 i = 0; i < count; i++) {
+    for (uint32 i = 0U; i < obj_count - 1U; i++) {
         char *next_obj = cur + obj_size;
         *(uint64 *)cur = (uint64)next_obj;
         cur = next_obj;
     }
-    *(uint64 *)cur = 0;
+    *(uint64 *)cur = 0ULL;
 }
 
-void create_cache(char *cache_name, kmem_cache_t *cache, uint32 object_size) {
+/**
+ * @brief 格式化并初始化一个 kmem_cache_t 控制块（内置池与动态池完全统一）
+ *
+ * 依赖前置条件：percpu_static_init() 已完成（alloc_percpu 底层仅依赖 PMM + VMM，不依赖 SLUB）。
+ *
+ * @param cache_name  缓存池名称
+ * @param cache       待初始化的 kmem_cache_t 指针
+ * @param object_size 原始对象字节数（须在 1 .. 2048 B 之间）
+ * @return boolean    初始化成功返回 TRUE，参数越界或 alloc_percpu OOM 返回 FALSE
+ */
+boolean slub_init_cache(const char *cache_name, kmem_cache_t *cache, uint32 object_size) {
+    uint32 aligned_size = object_size_align(object_size);
+    if (cache == NULL || object_size == 0U || aligned_size  > SLUB_MAX_OBJECT_SIZE) {
+        return FALSE;
+    }
+
+    /* 1. 统一向动态 Per-CPU 分配器申请每核私有快路径槽位（内部已全核清零） */
+    kmem_cache_cpu_t *cpu_slub = alloc_percpu(kmem_cache_cpu_t);
+    if (cpu_slub == NULL) {
+        PR_ERROR("slub: alloc_percpu failed for cache '%s'\n", cache_name ? cache_name : "?");
+        return FALSE;
+    }
+
+    /* 2. 初始化核心几何参数（恒为 order=0 单 4 KB 页，object_per_slub 范围 2..512） */
     cache->name            = cache_name;
-    cache->object_size     = object_size_align(object_size);
-    cache->order_per_slub  = object_size_order(cache->object_size);
-    cache->object_per_slub = (PAGE_4K_SIZE << cache->order_per_slub) / cache->object_size;
-    cache->slub_count      = 0;
-    cache->total_using     = 0;
-    cache->total_free      = 0;
+    cache->object_size     = aligned_size;
+    cache->object_per_slub = (uint32)(PAGE_4K_SIZE / aligned_size);
+    cache->cpu_slub        = cpu_slub;
 
-    for (int i = 0; i < CONFIG_NUMA_NODES; i++) {
-        list_head_init(&cache->node[i].partial_list);
-        cache->node[i].nr_partial = 0;
-        // spinlock_init(&cache->node[i].list_lock); // 🌟 架构预留：未来在此处初始化自旋锁
+    /* 3. 初始化各 NUMA 节点共享 partial 链表与节点独立自旋锁 */
+    for (uint32 nid = 0U; nid < CONFIG_NUMA_NODES; nid++) {
+        cache->node[nid].list_lock  = 0U;
+        cache->node[nid].nr_partial = 0U;
+        list_head_init(&cache->node[nid].partial_list);
     }
 
-    cache->cpu_slub = (kmem_cache_cpu_t *)alloc_percpu(kmem_cache_cpu_t);
-    for (int i = 0; i < cpu_info.nr_possible_cpus; i++) {
-        kmem_cache_cpu_t *c = per_cpu_ptr(cache->cpu_slub, i);
+    /* 4. 显式清空所有逻辑 CPU 的私有快路径指针（防御性初始化） */
+    for (uint32 cpu = 0U; cpu < cpu_info.nr_possible_cpus; cpu++) {
+        kmem_cache_cpu_t *c = per_cpu_ptr(cache->cpu_slub, cpu);
         c->freelist = NULL;
-        c->page = NULL;
+        c->page     = NULL;
     }
+
+    return TRUE;
 }
 
-static inline page_t *new_slub(kmem_cache_t *cache, uint8 nid) {
-    page_t *slub = buddy_alloc_pages_node(cache->order_per_slub, nid);
-    if (!slub) return NULL;
+/**
+ * @brief 向本地 NUMA Buddy 申请一张全新 order=0 (4 KB) 页并切分为 SLUB 对象链
+ *
+ * 锁序约束：调用此函数时绝对不可持有任何 kmem_cache_node_t.list_lock，防止与 Buddy 死锁。
+ *
+ * @param cache 目标缓存池
+ * @param nid   目标 NUMA 节点 ID
+ * @return page_t* 成功返回已格式化的 4 KB 页描述符，OOM 返回 NULL
+ */
+static page_t *new_slub(kmem_cache_t *cache, uint8 nid) {
+    /* 纯 order=0 单页分配：100% 命中 Buddy percpu_pageset 无锁快路径 */
+    page_t *slub = buddy_alloc_pages_node(0U, nid);
+    if (slub == NULL) {
+        return NULL;
+    }
 
-    slub->flags |= (1ULL << PG_SLUB);
-    slub->using_count = 0;
-    slub->free_count  = cache->object_per_slub;
-    slub->free_list   = page_to_va(slub);
+    void *va = page_to_va(slub);
+    free_list_init(va, cache->object_size, cache->object_per_slub);
+
+    slub->flags      |= (1ULL << PG_SLUB);
     slub->slub_cache  = cache;
+    slub->free_list   = va;
+    slub->using_count = 0U;
+    slub->free_count  = cache->object_per_slub;
+    list_head_init(&slub->list);
 
-    free_list_init(slub->free_list, cache->object_size, cache->object_per_slub - 1);
-
-    // 我们不再在 new_slub 时增加全局统计，改在最终挂载给 CPU 时统计，保证一致性
     return slub;
 }
 
+/* =========================================================================
+ * 2. 核心分配与释放（无锁快路径 + PG_SLUB_FROZEN 严格所有权慢路径）
+ * ========================================================================= */
+
+/**
+ * @brief 从指定 SLUB 缓存池分配一个对象
+ *
+ * 四级分配路径：
+ *   1. L1 本核无锁快路径：关中断后直接弹出 c->freelist，零自旋锁、零跨核写；
+ *   2. L1.5 回收远程归还对象：旧独占页 c->page 若已被他核释放了对象，直接就地复用；
+ *   3. L2 节点 partial 池：持锁从本 NUMA 节点 partial_list 领用半满页并原子冻结；
+ *   4. L3 Buddy 慢路径：解锁后向本地 NUMA Buddy 申请全新 order=0 页并冻结接管。
+ *
+ * @param cache 目标缓存池指针
+ * @return void* 成功返回对象线性地址，OOM 返回 NULL
+ */
 void *kmem_cache_alloc(kmem_cache_t *cache) {
     if (cache == NULL) return NULL;
 
-    // preempt_disable();
+    uint64 irq_flags;
+    local_irq_save(&irq_flags);
 
     kmem_cache_cpu_t *c = this_cpu_ptr(cache->cpu_slub);
     void *object = c->freelist;
 
-    if (object) {
+    /* --- L1 本核无锁快路径：直接弹出空闲链表头，不碰任何共享字段与锁 --- */
+    if (object != NULL) {
         c->freelist = (void *)(*(uint64 *)object);
-        c->page->free_count--;
-        c->page->using_count++;
-        cache->total_free--;
-        cache->total_using++;
-        // preempt_enable();
+        local_irq_restore(irq_flags);
         return object;
     }
 
+    /* --- 慢路径 1：处理当前已耗尽的旧独占页 c->page --- */
+    if (c->page != NULL) {
+        page_t *old_page = c->page;
+        uint8   old_nid  = page_to_nid(old_page);
+        kmem_cache_node_t *old_node = &cache->node[old_nid];
+
+        spin_lock(&old_node->list_lock);
+        if (old_page->free_list != NULL) {
+            /* 远程核已向 old_page 归还对象：直接接管其 free_list 继续无锁分配 */
+            c->freelist           = old_page->free_list;
+            old_page->free_list   = NULL;
+            old_page->using_count = cache->object_per_slub;
+            spin_unlock(&old_node->list_lock);
+
+            object      = c->freelist;
+            c->freelist = (void *)(*(uint64 *)object);
+            local_irq_restore(irq_flags);
+            return object;
+        }
+
+        /* old_page 确实已 100% 满载：清除冻结标记并脱离本核，后续首次远程释放会自动挂回 partial */
+        old_page->flags &= ~(1ULL << PG_SLUB_FROZEN);
+        c->page = NULL;
+        spin_unlock(&old_node->list_lock);
+    }
+
+    /* --- 慢路径 2：尝试从本地 NUMA 节点的 partial_list 领用一张半满页 --- */
     uint8 current_nid = this_cpu_read(&percpu_cpu_desc.nid);
     kmem_cache_node_t *n = &cache->node[current_nid];
     page_t *new_page = NULL;
 
-    // 🌟 修复 Bug 3：跨核摘取 Node 共享池时，必须加锁防撕裂！
-    // spin_lock(&n->list_lock);
+    spin_lock(&n->list_lock);
     if (!list_empty(&n->partial_list)) {
         new_page = CONTAINER_OF(n->partial_list.next, page_t, list);
         list_del(&new_page->list);
         n->nr_partial--;
-    }
-    // spin_unlock(&n->list_lock);
 
-    if (!new_page) {
+        /* 在持锁状态下原子完成冻结与所有权接管，彻底杜绝跨核竞态 */
+        new_page->flags      |= (1ULL << PG_SLUB_FROZEN);
+        c->page               = new_page;
+        c->freelist           = new_page->free_list;
+        new_page->free_list   = NULL;
+        new_page->using_count = cache->object_per_slub;
+    }
+    spin_unlock(&n->list_lock);
+
+    /* --- 慢路径 3：节点 partial 池为空，解锁后向本地 NUMA Buddy 申请全新 4 KB 页 --- */
+    if (new_page == NULL) {
         new_page = new_slub(cache, current_nid);
-        if (!new_page) {
-            // preempt_enable();
+        if (new_page == NULL) {
+            local_irq_restore(irq_flags);
             return NULL;
         }
-        cache->slub_count++;
-        cache->total_free += cache->object_per_slub;
+
+        /* 新页尚未暴露给任何其他核，可直接冻结并接管 */
+        new_page->flags      |= (1ULL << PG_SLUB_FROZEN);
+        c->page               = new_page;
+        c->freelist           = new_page->free_list;
+        new_page->free_list   = NULL;
+        new_page->using_count = cache->object_per_slub;
     }
 
-    c->page = new_page;
-    c->freelist = new_page->free_list;
-
-    object = c->freelist;
+    /* 从刚接管的新页弹出首个对象返回 */
+    object      = c->freelist;
     c->freelist = (void *)(*(uint64 *)object);
 
-    c->page->free_count--;
-    c->page->using_count++;
-    cache->total_free--;
-    cache->total_using++;
-
-    // preempt_enable();
+    local_irq_restore(irq_flags);
     return object;
 }
 
+/**
+ * @brief 将对象归还至指定 SLUB 缓存池
+ *
+ * 两级释放路径：
+ *   1. L1 本核无锁快路径：对象属于本核当前独占页 c->page 时，直接头插回 c->freelist；
+ *   2. L2 跨核/非独占页慢路径：在页所属 NUMA 节点锁保护下挂回 page->free_list 并递减 using_count；
+ *      - 若页带有 PG_SLUB_FROZEN（正被他核独占），直接解锁返回，绝不触碰 partial_list 或 Buddy；
+ *      - 若页从满载变为半满（using_count == object_per_slub - 1），挂入本节点 partial_list；
+ *      - 若页彻底变空（using_count == 0）且节点滞回余量充足（nr_partial > SLUB_MIN_PARTIAL），
+ *        从 partial_list 摘除后解锁归还 Buddy。
+ *
+ * @param cache  目标缓存池指针
+ * @param object 待释放对象线性地址
+ * @return int32 成功返回 0，非法指针或归属不匹配返回 -1
+ */
 int32 kmem_cache_free(kmem_cache_t *cache, void *object) {
     if (cache == NULL || object == NULL) return -1;
 
-    // preempt_disable();
-
-    page_t *object_slub = compound_head(va_to_page(object));
-    if (object_slub->slub_cache != cache || !(object_slub->flags & (1ULL << PG_SLUB))) {
-        // preempt_enable();
+    /* 纯 order=0 单页引擎：va_to_page 直接定位主页，无需 compound_head */
+    page_t *object_slub = va_to_page(object);
+    if ((object_slub->flags & (1ULL << PG_SLUB)) == 0ULL || object_slub->slub_cache != cache) {
         return -1;
     }
 
+    uint64 irq_flags;
+    local_irq_save(&irq_flags);
+
     kmem_cache_cpu_t *c = this_cpu_ptr(cache->cpu_slub);
 
+    /* --- L1 本核无锁快路径：直接归还到本核独占页的本地 freelist --- */
     if (c->page == object_slub) {
-        // 🌟 修复 Bug 2：强制使用 uint64 转换，并同步维护 page_t 级别的 free_list 一致性
         *(uint64 *)object = (uint64)c->freelist;
-        c->freelist = object;
-        // 同步大页元数据，防止 CPU 被切走导致状态分离
-        object_slub->free_list = object;
-
-        object_slub->free_count++;
-        object_slub->using_count--;
-        cache->total_free++;
-        cache->total_using--;
-        // preempt_enable();
+        c->freelist       = object;
+        local_irq_restore(irq_flags);
         return 0;
     }
 
-    // 慢路径回收：归还非当前 CPU 独占的大页
-    *(uint64 *)object = (uint64)object_slub->free_list;
+    /* --- L2 慢路径：在页所属 NUMA 节点锁保护下归还对象并维护页状态机 --- */
+    uint8 nid = page_to_nid(object_slub);
+    kmem_cache_node_t *n = &cache->node[nid];
+    boolean free_to_buddy = FALSE;
+
+    spin_lock(&n->list_lock);
+
+    *(uint64 *)object      = (uint64)object_slub->free_list;
     object_slub->free_list = object;
-    object_slub->free_count++;
     object_slub->using_count--;
-    cache->total_free++;
-    cache->total_using--;
 
-    if (object_slub->using_count == cache->object_per_slub - 1) {
-        uint8 nid = page_to_nid(object_slub);
-        kmem_cache_node_t *n = &cache->node[nid];
-
-        // 🌟 锁防线：向 Node 共享链表追加数据，必须防撕裂
-        // spin_lock(&n->list_lock);
-        list_add(&object_slub->list, &n->partial_list);
-        n->nr_partial++;
-        // spin_unlock(&n->list_lock);
-    }
-    else if (object_slub->using_count == 0) {
-        uint8 nid = page_to_nid(object_slub);
-        kmem_cache_node_t *n = &cache->node[nid];
-
-        // 当共享池比较充足时，释放整个物理页
-        if (n->nr_partial >= 2) {
-            // 🌟 锁防线：将大页从共享链表彻底摘除
-            // spin_lock(&n->list_lock);
-            list_del(&object_slub->list);
-            n->nr_partial--;
-            // spin_unlock(&n->list_lock);
-
-            object_slub->flags &= ~(1ULL << PG_SLUB);
-            object_slub->slub_cache = NULL;
-            buddy_free_pages(object_slub);
-
-            cache->total_free -= cache->object_per_slub;
-            cache->slub_count--;
+    /* 仅当该页未被任何 CPU 冻结独占时，才允许更新 partial_list 或回收物理页 */
+    if ((object_slub->flags & (1ULL << PG_SLUB_FROZEN)) == 0ULL) {
+        if (object_slub->using_count == 0U) {
+            /* 因 object_per_slub >= 2，using_count 从 1 降为 0 前该页必定已在 partial_list 上 */
+            if (n->nr_partial > SLUB_MIN_PARTIAL) {
+                list_del(&object_slub->list);
+                n->nr_partial--;
+                object_slub->flags      &= ~(1ULL << PG_SLUB);
+                object_slub->slub_cache  = NULL;
+                object_slub->free_list   = NULL;
+                free_to_buddy            = TRUE;
+            }
+        } else if (object_slub->using_count == cache->object_per_slub - 1U) {
+            /* 状态跃迁：FULL -> PARTIAL，挂入节点共享后备池供同节点各核领用 */
+            list_add(&object_slub->list, &n->partial_list);
+            n->nr_partial++;
         }
     }
 
-    // preempt_enable();
+    spin_unlock(&n->list_lock);
+    local_irq_restore(irq_flags);
+
+    /* 在完全解锁状态下归还 order=0 页给 Buddy（自动回流本核 PCP） */
+    if (free_to_buddy) {
+        buddy_free_pages(object_slub);
+    }
+
     return 0;
 }
 
+/* =========================================================================
+ * 3. 通用 kmalloc / kfree 与动态缓存池管理接口
+ * ========================================================================= */
+
+/**
+ * @brief 通用内核内存分配接口
+ *
+ * 分流策略：
+ *   - 1 .. 2048 B ：O(1) 映射到 kmalloc_cache[0..8]（纯 order=0 SLUB 无锁快路径）；
+ *   - 2049 B .. 4 MB：直通本地 NUMA Buddy（2049..4096 B 命中 order=0 PCP 无锁缓存）。
+ *
+ * @param size 请求字节数
+ * @return void* 成功返回内核线性地址，失败返回 NULL
+ */
 void *kmalloc(uint64 size) {
-    if (size == 0 || size > MAX_OBJECT_SIZE) return NULL;
-    uint32 index = 0;
-    size = object_size_align(size) >> 4;
-    while (size >= 1) { index++; size >>= 1; }
-    return kmem_cache_alloc(kmalloc_cache[index]);
+    if (size == 0ULL || size > KMALLOC_MAX_SIZE) {
+        return NULL;
+    }
+
+    /* 路径 A：<= 2 KB 走 SLUB 9 档通用池 */
+    if (size <= SLUB_MAX_OBJECT_SIZE) {
+        uint32 aligned = object_size_align((uint32)size);
+        uint32 index   = (uint32)asm_tzcnt((uint64)aligned) - 3U; /* 8->0, 16->1, ..., 2048->8 */
+        return kmem_cache_alloc(&kmalloc_cache[index]);
+    }
+
+    /* 路径 B：> 2 KB 直通本地 NUMA Buddy */
+    uint64 pages = (size + PAGE_4K_SIZE - 1ULL) >> 12;
+    uint32 order = (pages <= 1ULL) ? 0U : (64U - (uint32)asm_lzcnt(pages - 1ULL));
+    uint8  nid   = this_cpu_read(&percpu_cpu_desc.nid);
+
+    page_t *page = buddy_alloc_pages_node(order, nid);
+    return (page != NULL) ? page_to_va(page) : NULL;
 }
 
+/**
+ * @brief 通用内核内存释放接口（自动识别 SLUB 对象与 Buddy 直出页）
+ *
+ * @param va 由 kmalloc / kzalloc 返回的线性地址（允许传入 NULL）
+ * @return int32 成功返回 0，非法地址返回 -1
+ */
 int32 kfree(void *va) {
-    if (va == NULL) return -1;
-    page_t *slub = compound_head(va_to_page(va));
-    if (!(slub->flags & (1ULL << PG_SLUB)) || slub->slub_cache == NULL) return -1;
-    return kmem_cache_free(slub->slub_cache, va);
+    if (va == NULL) return 0;
+
+    page_t *page = va_to_page(va);
+
+    /* 分流 A：带有 PG_SLUB 标志 -> 交由对应 SLUB 缓存池释放 */
+    if ((page->flags & (1ULL << PG_SLUB)) != 0ULL) {
+        if (page->slub_cache == NULL) return -1;
+        return kmem_cache_free(page->slub_cache, va);
+    }
+
+    /* 分流 B：Buddy 直出块 -> 必须按 4 KB 页首对齐，直接归还 Buddy */
+    if (((uint64)va & (PAGE_4K_SIZE - 1ULL)) != 0ULL) {
+        PR_ERROR("kfree: unaligned non-slub pointer %#lx\n", (uint64)va);
+        return -1;
+    }
+    buddy_free_pages(page);
+    return 0;
 }
 
-kmem_cache_t *kmem_cache_create(char *cache_name, uint32 object_size) {
-    if (object_size > MAX_OBJECT_SIZE) return NULL;
-    kmem_cache_t *cache = kmem_cache_alloc(&kmem_cache);
-    if (!cache) return NULL;
-    create_cache(cache_name, cache, object_size);
+/**
+ * @brief 创建自定义 SLUB 对象缓存池（最大支持 2048 B）
+ *
+ * 控制块直接通过 kmalloc(sizeof(kmem_cache_t)) 分配（<=2KB 走 kmalloc-2k，>2KB 自动走 Buddy）。
+ *
+ * @param cache_name  缓存池名称
+ * @param object_size 单个对象字节数（1 .. 2048 B）
+ * @return kmem_cache_t* 成功返回控制块指针，参数非法或 OOM 返回 NULL
+ */
+kmem_cache_t *kmem_cache_create(const char *cache_name, uint32 object_size) {
+    if (object_size == 0U || object_size > SLUB_MAX_OBJECT_SIZE) {
+        PR_ERROR("slub: kmem_cache_create '%s' invalid size %u (max %u)\n",
+                 cache_name ? cache_name : "?", object_size, SLUB_MAX_OBJECT_SIZE);
+        return NULL;
+    }
+
+    kmem_cache_t *cache = (kmem_cache_t *)kmalloc(sizeof(kmem_cache_t));
+    if (cache == NULL) {
+        return NULL;
+    }
+
+    if (!slub_init_cache(cache_name, cache, object_size)) {
+        kfree(cache);
+        return NULL;
+    }
+
     return cache;
+}
+
+/**
+ * @brief 销毁由 kmem_cache_create 创建的动态缓存池并回收全部物理页与 Per-CPU 槽位
+ *
+ * 注意：调用方必须确保该缓存池所有已分配对象均已归还且无并发访问；
+ *       禁止销毁内置的 kmalloc_cache[0..8] 静态控制块。
+ *
+ * @param cache 待销毁的动态缓存池指针
+ * @return int32 成功返回 0，非法或试图销毁内置池返回 -1
+ */
+int32 kmem_cache_destroy(kmem_cache_t *cache) {
+    if (cache == NULL ||
+        (cache >= &kmalloc_cache[0] && cache < &kmalloc_cache[KMALLOC_CACHE_SIZE])) {
+        return -1;
+    }
+
+    /* 1. 回收各核当前冻结独占的活跃 Slab 页 */
+    for (uint32 cpu = 0U; cpu < cpu_info.nr_possible_cpus; cpu++) {
+        kmem_cache_cpu_t *c = per_cpu_ptr(cache->cpu_slub, cpu);
+        if (c->page != NULL) {
+            page_t *p = c->page;
+            c->page     = NULL;
+            c->freelist = NULL;
+            p->flags      &= ~((1ULL << PG_SLUB) | (1ULL << PG_SLUB_FROZEN));
+            p->slub_cache  = NULL;
+            p->free_list   = NULL;
+            buddy_free_pages(p);
+        }
+    }
+
+    /* 2. 回收各 NUMA 节点 partial_list 中残留的所有 Slab 页 */
+    for (uint32 nid = 0U; nid < CONFIG_NUMA_NODES; nid++) {
+        kmem_cache_node_t *n = &cache->node[nid];
+        while (!list_empty(&n->partial_list)) {
+            page_t *p = CONTAINER_OF(n->partial_list.next, page_t, list);
+            list_del(&p->list);
+            n->nr_partial--;
+            p->flags      &= ~((1ULL << PG_SLUB) | (1ULL << PG_SLUB_FROZEN));
+            p->slub_cache  = NULL;
+            p->free_list   = NULL;
+            buddy_free_pages(p);
+        }
+    }
+
+    /* 3. 归还动态 Per-CPU 槽位与控制块自身 */
+    free_percpu(cache->cpu_slub);
+    kfree(cache);
+    return 0;
 }
