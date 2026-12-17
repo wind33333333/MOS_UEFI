@@ -127,6 +127,9 @@ void kernel_init(void) {
     *ptr8 = 0xDEADBEEF;
     kfree(ptr8);
 
+    uint64 *ptr1 = kmalloc(2049);
+    kfree(ptr1);
+
     vmalloc_init();                                             //初始化vmalloc
     per_cpu_init();                                             //加载cpu资源
     apic_table_init();                                          //apic表初始化

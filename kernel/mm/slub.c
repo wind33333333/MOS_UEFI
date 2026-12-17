@@ -12,8 +12,8 @@
 kmem_cache_t kmalloc_cache[KMALLOC_CACHE_SIZE];
 
 const char *kmalloc_name[KMALLOC_CACHE_SIZE] = {
-    "kmalloc-8b",  "kmalloc-16b",  "kmalloc-32b",  "kmalloc-64b", "kmalloc-128b",
-    "kmalloc-256b","kmalloc-512b", "kmalloc-1kb",  "kmalloc-2kb"
+    "kmalloc-8",  "kmalloc-16",  "kmalloc-32",  "kmalloc-64", "kmalloc-128",
+    "kmalloc-256","kmalloc-512", "kmalloc-1k",  "kmalloc-2k"
 };
 
 /* =========================================================================
@@ -66,8 +66,12 @@ static inline void free_list_init(void *start_ptr, uint32 obj_size, uint32 obj_c
  * @return boolean    初始化成功返回 TRUE，参数越界或 alloc_percpu OOM 返回 FALSE
  */
 boolean slub_init_cache(const char *cache_name, kmem_cache_t *cache, uint32 object_size) {
+    if (cache == NULL || object_size == 0U || object_size > SLUB_MAX_OBJECT_SIZE) {
+        return FALSE;
+    }
+
     uint32 aligned_size = object_size_align(object_size);
-    if (cache == NULL || object_size == 0U || aligned_size  > SLUB_MAX_OBJECT_SIZE) {
+    if (aligned_size > SLUB_MAX_OBJECT_SIZE) {
         return FALSE;
     }
 
@@ -102,7 +106,7 @@ boolean slub_init_cache(const char *cache_name, kmem_cache_t *cache, uint32 obje
 }
 
 /**
- * @brief 向本地 NUMA Buddy 申请一张全新 order=0 (4 KB) 页并切分为 SLUB 对象链
+ * @brief 向指定 NUMA 节点 Buddy 申请一张全新 order=0 (4 KB) 页并切分为 SLUB 对象链
  *
  * 锁序约束：调用此函数时绝对不可持有任何 kmem_cache_node_t.list_lock，防止与 Buddy 死锁。
  *
@@ -111,7 +115,7 @@ boolean slub_init_cache(const char *cache_name, kmem_cache_t *cache, uint32 obje
  * @return page_t* 成功返回已格式化的 4 KB 页描述符，OOM 返回 NULL
  */
 static page_t *new_slub(kmem_cache_t *cache, uint8 nid) {
-    /* 纯 order=0 单页分配：100% 命中 Buddy percpu_pageset 无锁快路径 */
+    /* 纯 order=0 单页分配：本地节点时 100% 命中 Buddy percpu_pageset 无锁快路径 */
     page_t *slub = buddy_alloc_pages_node(0U, nid);
     if (slub == NULL) {
         return NULL;
@@ -131,11 +135,11 @@ static page_t *new_slub(kmem_cache_t *cache, uint8 nid) {
 }
 
 /* =========================================================================
- * 2. 核心分配与释放（无锁快路径 + PG_SLUB_FROZEN 严格所有权慢路径）
+ * 2. 核心分配与释放（无锁快路径 + 跨节点慢路径 + PG_SLUB_FROZEN 状态机）
  * ========================================================================= */
 
 /**
- * @brief 从指定 SLUB 缓存池分配一个对象
+ * @brief 从指定 SLUB 缓存池在本地 NUMA 节点分配一个对象
  *
  * 四级分配路径：
  *   1. L1 本核无锁快路径：关中断后直接弹出 c->freelist，零自旋锁、零跨核写；
@@ -233,6 +237,72 @@ void *kmem_cache_alloc(kmem_cache_t *cache) {
 }
 
 /**
+ * @brief 从指定 SLUB 缓存池在目标 NUMA 节点 nid 上分配一个对象（支持跨节点代分配）
+ *
+ * 设计要点：
+ *   1. 若 nid 越界或等于当前 CPU 所属本地节点，直接走 kmem_cache_alloc() 享受 L1 无锁快路径；
+ *   2. 跨节点分配时绝不干扰当前 CPU 的独占页 c->page，也绝不给远程页打 PG_SLUB_FROZEN；
+ *   3. 直接在目标节点 list_lock 保护下从 partial_list 弹出单个对象（空则向目标节点 Buddy 要新页，
+ *      取出 1 个对象后将剩余对象挂入目标节点 partial_list），与 kmem_cache_free() 状态机 100% 兼容。
+ *
+ * @param cache 目标缓存池指针
+ * @param nid   目标 NUMA 节点 ID（越界时自动回退至本地节点）
+ * @return void* 成功返回位于目标 NUMA 节点上的对象线性地址，OOM 返回 NULL
+ */
+void *kmem_cache_alloc_node(kmem_cache_t *cache, uint8 nid) {
+    if (cache == NULL) return NULL;
+
+    /* 1. 命中本地节点或 nid 非法时，直接转发至无锁快路径 */
+    uint8 local_nid = this_cpu_read(&percpu_cpu_desc.nid);
+    if (nid >= CONFIG_NUMA_NODES || nid == local_nid) {
+        return kmem_cache_alloc(cache);
+    }
+
+    /* 2. 跨节点慢路径：持目标节点锁从 partial_list 队头页弹出 1 个对象 */
+    kmem_cache_node_t *n = &cache->node[nid];
+    uint64 irq_flags;
+    void  *object = NULL;
+
+    spin_lock_irqsave(&n->list_lock, &irq_flags);
+    if (!list_empty(&n->partial_list)) {
+        page_t *page = CONTAINER_OF(n->partial_list.next, page_t, list);
+        object          = page->free_list;
+        page->free_list = (void *)(*(uint64 *)object);
+        page->using_count++;
+
+        /* 本页最后一个空闲对象被取走：状态跃迁 PARTIAL -> FULL，从 partial_list 摘除 */
+        if (page->free_list == NULL) {
+            list_del(&page->list);
+            n->nr_partial--;
+        }
+        spin_unlock_irqrestore(&n->list_lock, irq_flags);
+        return object;
+    }
+    spin_unlock_irqrestore(&n->list_lock, irq_flags);
+
+    /* 3. 目标节点无可用半满页：解锁后向目标节点 Buddy 申请全新 order=0 页 */
+    page_t *new_page = new_slub(cache, nid);
+    if (new_page == NULL) {
+        return NULL;
+    }
+
+    /*
+     * 弹出第 1 个对象后，因 object_per_slub >= 2，new_page 必然仍至少剩余 1 个空闲对象；
+     * 不打 PG_SLUB_FROZEN，直接作为非冻结半满页挂入目标节点 partial_list 供目标节点各核复用。
+     */
+    object                = new_page->free_list;
+    new_page->free_list   = (void *)(*(uint64 *)object);
+    new_page->using_count = 1U;
+
+    spin_lock_irqsave(&n->list_lock, &irq_flags);
+    list_add(&new_page->list, &n->partial_list);
+    n->nr_partial++;
+    spin_unlock_irqrestore(&n->list_lock, irq_flags);
+
+    return object;
+}
+
+/**
  * @brief 将对象归还至指定 SLUB 缓存池
  *
  * 两级释放路径：
@@ -311,11 +381,11 @@ int32 kmem_cache_free(kmem_cache_t *cache, void *object) {
 }
 
 /* =========================================================================
- * 3. 通用 kmalloc / kfree 与动态缓存池管理接口
+ * 3. 通用 kmalloc / kmalloc_node / kfree 与动态缓存池管理接口
  * ========================================================================= */
 
 /**
- * @brief 通用内核内存分配接口
+ * @brief 通用内核内存分配接口（本地 NUMA 节点，零额外节点判断分支）
  *
  * 分流策略：
  *   - 1 .. 2048 B ：O(1) 映射到 kmalloc_cache[0..8]（纯 order=0 SLUB 无锁快路径）；
@@ -346,9 +416,44 @@ void *kmalloc(uint64 size) {
 }
 
 /**
+ * @brief 通用内核跨节点内存分配接口（在指定 NUMA 节点 nid 上分配）
+ *
+ * 分流策略与 kmalloc 一致：
+ *   - 1 .. 2048 B ：走 kmem_cache_alloc_node(&kmalloc_cache[index], nid)；
+ *   - 2049 B .. 4 MB：直通 buddy_alloc_pages_node(order, nid)。
+ *
+ * @param size 请求字节数
+ * @param nid  目标 NUMA 节点 ID（越界时自动回退至本地节点）
+ * @return void* 成功返回目标节点上的内核线性地址，失败返回 NULL
+ */
+void *kmalloc_node(uint64 size, uint8 nid) {
+    if (size == 0ULL || size > KMALLOC_MAX_SIZE) {
+        return NULL;
+    }
+
+    if (nid >= CONFIG_NUMA_NODES) {
+        nid = this_cpu_read(&percpu_cpu_desc.nid);
+    }
+
+    /* 路径 A：<= 2 KB 走 SLUB 跨节点分配 */
+    if (size <= SLUB_MAX_OBJECT_SIZE) {
+        uint32 aligned = object_size_align((uint32)size);
+        uint32 index   = (uint32)asm_tzcnt((uint64)aligned) - 3U;
+        return kmem_cache_alloc_node(&kmalloc_cache[index], nid);
+    }
+
+    /* 路径 B：> 2 KB 直通目标 NUMA 节点 Buddy */
+    uint64 pages = (size + PAGE_4K_SIZE - 1ULL) >> 12;
+    uint32 order = (pages <= 1ULL) ? 0U : (64U - (uint32)asm_lzcnt(pages - 1ULL));
+
+    page_t *page = buddy_alloc_pages_node(order, nid);
+    return (page != NULL) ? page_to_va(page) : NULL;
+}
+
+/**
  * @brief 通用内核内存释放接口（自动识别 SLUB 对象与 Buddy 直出页）
  *
- * @param va 由 kmalloc / kzalloc 返回的线性地址（允许传入 NULL）
+ * @param va 由 kmalloc / kmalloc_node / kzalloc 返回的线性地址（允许传入 NULL）
  * @return int32 成功返回 0，非法地址返回 -1
  */
 int32 kfree(void *va) {

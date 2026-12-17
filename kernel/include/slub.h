@@ -77,6 +77,7 @@ typedef struct kmem_cache_t {
 /* =========================================================================
  * 3. 对外核心 API 声明
  * ========================================================================= */
+void slub_init(void);
 
 /** 创建自定义 SLUB 对象缓存池（object_size 须在 1 .. 2048 B 之间，失败返回 NULL） */
 kmem_cache_t *kmem_cache_create(const char *cache_name, uint32 object_size);
@@ -84,22 +85,36 @@ kmem_cache_t *kmem_cache_create(const char *cache_name, uint32 object_size);
 /** 销毁由 kmem_cache_create 创建的动态缓存池（调用方须确保所有对象已释放） */
 int32         kmem_cache_destroy(kmem_cache_t *cache);
 
-/** 从指定缓存池分配一个对象（本核无锁快路径，OOM 返回 NULL） */
+/** 从指定缓存池分配一个对象（本地 NUMA 节点，本核无锁快路径，OOM 返回 NULL） */
 void         *kmem_cache_alloc(kmem_cache_t *cache);
+
+/** 从指定缓存池在目标 NUMA 节点 nid 上分配一个对象（支持跨节点代分配，OOM 返回 NULL） */
+void         *kmem_cache_alloc_node(kmem_cache_t *cache, uint8 nid);
 
 /** 将对象归还至指定缓存池（本核无锁快路径 / 跨核按 page->nid 精准归还） */
 int32         kmem_cache_free(kmem_cache_t *cache, void *object);
 
-/** 通用内核动态分配：<= 2 KB 走 SLUB，> 2 KB 直通本地 NUMA Buddy */
+/** 通用内核动态分配（本地 NUMA 节点）：<= 2 KB 走 SLUB，> 2 KB 直通本地 Buddy */
 void         *kmalloc(uint64 size);
+
+/** 通用内核跨节点动态分配：在指定 NUMA 节点 nid 上分配（<= 2 KB 走 SLUB，> 2 KB 直通 Buddy） */
+void         *kmalloc_node(uint64 size, uint8 nid);
 
 /** 通用内核内存释放：自动识别 PG_SLUB 分流至 SLUB 或 Buddy */
 int32         kfree(void *va);
 
-/** 通用内核清零分配 */
+/** 通用内核清零分配（本地 NUMA 节点） */
 static inline void *kzalloc(uint64 size) {
     if (size == 0ULL) return NULL;
     void *ptr = kmalloc(size);
+    if (ptr != NULL) asm_mem_set(ptr, 0, size);
+    return ptr;
+}
+
+/** 通用内核跨节点清零分配（指定 NUMA 节点 nid） */
+static inline void *kzalloc_node(uint64 size, uint8 nid) {
+    if (size == 0ULL) return NULL;
+    void *ptr = kmalloc_node(size, nid);
     if (ptr != NULL) asm_mem_set(ptr, 0, size);
     return ptr;
 }
@@ -108,8 +123,6 @@ static inline void *kzalloc(uint64 size) {
 static inline void *kzalloc_dma(uint64 size) {
     return kzalloc(align_up(size, 64ULL));
 }
-
-void slub_init(void);
 
 /* Direct Map 线性直接映射区物理/虚拟地址极速换算 */
 static inline uint64 va_to_pa(void *va) { return (uint64)va - vm_layout.direct_map_start; }
