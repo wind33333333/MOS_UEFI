@@ -4,6 +4,18 @@
 #include "../include/buddy.h"
 #include "printk.h"
 
+/* =========================================================================
+ * 0. 内置 9 档通用 kmalloc 缓存池（8 B ~ 2 KB，全系纯 order=0 单 4 KB 页）
+ * ========================================================================= */
+
+/** 静态控制块数组，彻底消除根级 kmem_cache 自举依赖 */
+kmem_cache_t kmalloc_cache[KMALLOC_CACHE_SIZE];
+
+const char *kmalloc_name[KMALLOC_CACHE_SIZE] = {
+    "kmalloc-8",  "kmalloc-16",  "kmalloc-32",  "kmalloc-64", "kmalloc-128",
+    "kmalloc-256","kmalloc-512", "kmalloc-1k",  "kmalloc-2k"
+};
+
 
 /**
  * @brief 将请求对象大小向上取整至 >= 8 B 的最小 2 次幂
@@ -127,8 +139,7 @@ kmem_cache_t *kmem_cache_create(const char *cache_name, uint32 object_size) {
  * @return int32 成功返回 0，非法或试图销毁内置池返回 -1
  */
 int32 kmem_cache_destroy(kmem_cache_t *cache) {
-    if (cache == NULL ||
-        (cache >= &kmalloc_cache[0] && cache < &kmalloc_cache[KMALLOC_CACHE_SIZE])) {
+    if (cache == NULL || (cache >= &kmalloc_cache[0] && cache < &kmalloc_cache[KMALLOC_CACHE_SIZE])) {
         return -1;
     }
 
@@ -449,17 +460,6 @@ int32 kmem_cache_free(kmem_cache_t *cache, void *object) {
     return 0;
 }
 
-/* =========================================================================
- * 0. 内置 9 档通用 kmalloc 缓存池（8 B ~ 2 KB，全系纯 order=0 单 4 KB 页）
- * ========================================================================= */
-
-/** 静态控制块数组，彻底消除根级 kmem_cache 自举依赖 */
-kmem_cache_t kmalloc_cache[KMALLOC_CACHE_SIZE];
-
-const char *kmalloc_name[KMALLOC_CACHE_SIZE] = {
-    "kmalloc-8",  "kmalloc-16",  "kmalloc-32",  "kmalloc-64", "kmalloc-128",
-    "kmalloc-256","kmalloc-512", "kmalloc-1k",  "kmalloc-2k"
-};
 
 
 /**
