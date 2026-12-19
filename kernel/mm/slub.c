@@ -253,17 +253,12 @@ void *kmem_cache_alloc_node(kmem_cache_t *cache, uint8 nid) {
     if (cache == NULL) return NULL;
 
     /* 1. 未指定节点或越界：零访存直接走本地快路径 */
-    if (__builtin_expect(nid == NUMA_NO_NODE || nid >= CONFIG_NUMA_NODES, 1)) {
+    if (nid == NUMA_NO_NODE || nid >= CONFIG_NUMA_NODES || nid == this_cpu_read(&percpu_cpu_desc.nid)) {
         return kmem_cache_alloc(cache);
     }
 
-    /* 2. 显式指定的节点恰好是本地节点：同样走本地无锁快路径 */
-    if (nid == this_cpu_read(&percpu_cpu_desc.nid)) {
-        return kmem_cache_alloc(cache);
-    }
 
-    /* 3. 跨节点零售路径：持目标节点锁从 partial_list 队头页弹出 1 个对象 */
-
+    /* 2. 跨节点零售路径：持目标节点锁从 partial_list 队头页弹出 1 个对象 */
     kmem_cache_node_t *n = &cache->node[nid];
     uint64 irq_flags;
     void  *object = NULL;
@@ -285,7 +280,7 @@ void *kmem_cache_alloc_node(kmem_cache_t *cache, uint8 nid) {
     }
     spin_unlock_irqrestore(&n->list_lock, irq_flags);
 
-    /* 4. 目标节点无可用半满页：解锁后向目标节点 Buddy 申请全新 order=0 页 */
+    /* 3. 目标节点无可用半满页：解锁后向目标节点 Buddy 申请全新 order=0 页 */
     page_t *new_page = new_slub(cache, nid);
     if (new_page == NULL) {
         return NULL;
