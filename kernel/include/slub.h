@@ -53,12 +53,12 @@ typedef struct kmem_cache_node_t {
  * @brief SLUB 缓存池描述符（内置 9 档 kmalloc 池与自定义缓存池统一结构）
  */
 typedef struct kmem_cache_t {
-    const char       *name;            /* 缓存池名称（调试与日志观测用） */
+    const char        *name;            /* 缓存池名称（调试与日志观测用） */
     uint32            object_size;     /* 向上对齐后的单个对象步长（8 .. 2048 B，2 的幂） */
     uint32            object_per_slub; /* 单张 4 KB 页可切分的对象总数（2 .. 512） */
 
     /* L1 每核私有快路径（统一由 alloc_percpu(kmem_cache_cpu_t) 分配的 0 基址偏移指针） */
-    kmem_cache_cpu_t *cpu_slub;
+    kmem_cache_cpu_t  *cpu_slub;
 
     /* L2 按 NUMA 节点隔离的共享后备池（杜绝跨节点 partial 污染与全局锁争用） */
     kmem_cache_node_t node[CONFIG_NUMA_NODES];

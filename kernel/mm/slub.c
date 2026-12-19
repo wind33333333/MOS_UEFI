@@ -512,8 +512,7 @@ void *kmalloc(uint64 size) {
         return kmem_cache_alloc(&kmalloc_cache[kmalloc_index(size)]);
     }
 
-    uint8   nid  = this_cpu_read(&percpu_cpu_desc.nid);
-    page_t *page = buddy_alloc_pages_node(kmalloc_large_order(size), nid);
+    page_t *page = buddy_alloc_pages(kmalloc_large_order(size));
     return (page != NULL) ? page_to_va(page) : NULL;
 }
 
@@ -537,9 +536,6 @@ void *kmalloc_node(uint64 size, uint8 nid) {
         return kmem_cache_alloc_node(&kmalloc_cache[kmalloc_index(size)], nid);
     }
 
-    if (nid >= CONFIG_NUMA_NODES) {
-        nid = this_cpu_read(&percpu_cpu_desc.nid);
-    }
     page_t *page = buddy_alloc_pages_node(kmalloc_large_order(size), nid);
     return (page != NULL) ? page_to_va(page) : NULL;
 }
