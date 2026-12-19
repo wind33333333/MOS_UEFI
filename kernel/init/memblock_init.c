@@ -153,7 +153,7 @@ uint64 memblock_alloc_node(uint64 size, uint64 align, uint32 nid) {
     if (!found) return ENOMEM;
 
     // 锁定源血统
-    uint8 original_nid = memblock.memory.region[index].nid;
+    uint32 original_nid = memblock.memory.region[index].nid;
     uint32 original_type = memblock.memory.region[index].type;
 
     // ---- 记入债务簿 (reserved) ----
@@ -220,7 +220,7 @@ int32 memblock_free(uint64 ptr, uint64 size) {
     if (!size) return EINVAL;
 
     // 认祖归宗
-    uint8 free_nid = NUMA_NO_NODE;
+    uint32 free_nid = NUMA_NO_NODE;
     uint32 free_type = 0;
     for (uint32 i = 0; i < memblock.reserved.count; i++) {
         uint64 r_base = memblock.reserved.region[i].base;
@@ -298,7 +298,7 @@ cleanup_reserved:
 static void memblock_set_node_by_intersection(memblock_type_t *mem_type, numa_mem_region_t *numa_reg) {
     uint64 srat_base = numa_reg->base;
     uint64 srat_size = numa_reg->size;
-    uint8 nid = numa_reg->node_id;
+    uint32 nid = numa_reg->node_id;
     uint64 srat_end = srat_base + srat_size;
 
     for (uint32 i = 0; i < mem_type->count; i++) {

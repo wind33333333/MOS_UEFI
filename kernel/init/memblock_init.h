@@ -37,8 +37,8 @@ uint64 memblock_alloc_node(uint64 size, uint64 align, uint32 nid);
 static inline uint64 memblock_alloc(uint64 size, uint64 align) {
     return memblock_alloc_node(size, align, NUMA_NO_NODE);
 }
-static inline uint64 memblock_zalloc_node(uint64 size, uint64 align, uint8 target_nid) {
-    uint64 pa = memblock_alloc_node(size, align, target_nid);
+static inline uint64 memblock_zalloc_node(uint64 size, uint64 align, uint32 nid) {
+    uint64 pa = memblock_alloc_node(size, align, nid);
     asm_mem_set(pa_to_va(pa), 0, size);
     return pa;
 }
