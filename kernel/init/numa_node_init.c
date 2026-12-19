@@ -103,7 +103,7 @@ static uint32 get_or_create_logical_node(uint32 phys_domain, uint32 *registered_
     }
 
     if (count >= numa_info.nr_possible_nodes || count == NUMA_NO_NODE) {
-        PR_ERROR("[NUMA] Logical node overflow (registered=%u, possible=%u)\n",
+        PR_ERROR("[NUMA] Logical node overflow (registered=%d, possible=%d)\n",
                  count, numa_info.nr_possible_nodes);
         while (1) asm_hlt();
     }
@@ -296,7 +296,7 @@ static void acpi_parse_srat(void) {
         return;
     }
     if (nr_nodes == NUMA_NO_NODE) {
-        PR_ERROR("[NUMA] Detected %u NUMA nodes, collides with NUMA_NO_NODE sentinel!\n", nr_nodes);
+        PR_ERROR("[NUMA] Detected %d NUMA nodes, collides with NUMA_NO_NODE sentinel!\n", nr_nodes);
         while (1) asm_hlt();
     }
 
@@ -358,7 +358,7 @@ static void acpi_parse_srat(void) {
         numa_set_node_online(0U);
     }
 
-    PR_INFO("[ACPI] SRAT parsing complete. Possible Nodes: %u, Online Nodes: %u.\n",
+    PR_INFO("[ACPI] SRAT parsing complete. Possible Nodes: %d, Online Nodes: %d.\n",
             numa_info.nr_possible_nodes, numa_info.nr_online_nodes);
 }
 
@@ -372,7 +372,7 @@ static void acpi_parse_srat(void) {
 static void acpi_parse_slit(void) {
     slit_t *slit_ptr = acpi_get_table(ACPI_SIG_SLIT, 0);
     if (slit_ptr == NULL) {
-        PR_INFO("[ACPI] No SLIT found. Keeping default flat NUMA distances (local=%u, remote=%u).\n",
+        PR_INFO("[ACPI] No SLIT found. Keeping default flat NUMA distances (local=%d, remote=%d).\n",
                 NUMA_LOCAL_DISTANCE, NUMA_REMOTE_DISTANCE);
         return;
     }
@@ -383,7 +383,7 @@ static void acpi_parse_slit(void) {
     uint64 max_entries = (header->length > 44U) ? (uint64)(header->length - 44U) : 0ULL;
 
     if (phys_localities == 0ULL || max_entries == 0ULL) {
-        PR_WARN("[ACPI] Malformed SLIT table (localities=%lu, len=%u); keeping default distances.\n",
+        PR_WARN("[ACPI] Malformed SLIT table (localities=%lu, len=%d); keeping default distances.\n",
                 phys_localities, header->length);
         return;
     }
@@ -408,11 +408,11 @@ static void acpi_parse_slit(void) {
             uint8 dist = slit_ptr->entries[slit_idx];
             numa_info.numa_distance[(uint64)log_i * (uint64)nr_nodes + (uint64)log_j] = dist;
 
-            PR_INFO("  [SLIT] Logical Node %u -> Node %u : Distance %u\n", log_i, log_j, dist);
+            PR_INFO("  [SLIT] Logical Node %d -> Node %d : Distance %d\n", log_i, log_j, dist);
         }
     }
 
-    PR_INFO("[ACPI] SLIT matrix loaded and compacted successfully (%ux%u).\n", nr_nodes, nr_nodes);
+    PR_INFO("[ACPI] SLIT matrix loaded and compacted successfully (%dx%d).\n", nr_nodes, nr_nodes);
 }
 
 /* =========================================================================
@@ -465,7 +465,7 @@ static void sanitize_numa_mem_regions(void) {
             }
 
             if (curr->base < prev_end) {
-                PR_WARN("[NUMA] Overlap detected: [%#lx - %#lx] Node %u overlaps with [%#lx - %#lx] Node %u\n",
+                PR_WARN("[NUMA] Overlap detected: [%#lx - %#lx] Node %d overlaps with [%#lx - %#lx] Node %d\n",
                         prev->base, prev_end, prev->node_id,
                         curr->base, curr_end, curr->node_id);
 
@@ -499,9 +499,9 @@ static void sanitize_numa_mem_regions(void) {
 
     numa_info.numa_mem_count = valid_count;
 
-    PR_INFO("[NUMA] Sanitization complete. Valid regions: %u\n", valid_count);
+    PR_INFO("[NUMA] Sanitization complete. Valid regions: %d\n", valid_count);
     for (uint32 i = 0U; i < valid_count; i++) {
-        PR_INFO("  Region %u: Base %#lx, Size %#lx, Node %u (Hotpluggable: %u)\n",
+        PR_INFO("  Region %d: Base %#lx, Size %#lx, Node %d (Hotpluggable: %d)\n",
                 i, regions[i].base, regions[i].size,
                 regions[i].node_id, regions[i].is_hotpluggable);
     }
