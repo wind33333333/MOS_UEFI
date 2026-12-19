@@ -225,7 +225,7 @@ static uint64 cpu_topo_alloc_dynamic_tables(uint32 nr_possible) {
     uint64 sz_online    = CPU_TOPO_ALIGN64(mask_bytes);
     uint64 total_bytes  = sz_hw + sz_lid2aid + sz_possible + sz_present + sz_online;
 
-    uint64 pa = memblock_zalloc(total_bytes, 64);
+    uint64 pa = memblock_zalloc(total_bytes, 8);
     if (pa == 0) {
         PR_ERROR("[CPU] memblock_alloc failed for topology tables (%ld bytes, nr_possible=%d)!\n",
                  total_bytes, nr_possible);

@@ -12,12 +12,11 @@
  * @brief 启动期向 memblock 申请指定字节内存并映射为内核直接映射虚拟地址
  *
  * @param size  申请字节数（须 > 0）
- * @param align 字节对齐要求（2 的幂）
  * @param tag   调试标签（OOM 时输出定位）
  * @return void* 转换后的内核虚拟地址
  */
-static void *numa_memblock_alloc_va(uint64 size, uint64 align, const char *tag) {
-    uint64 pa = memblock_alloc(size, align);
+static void *numa_memblock_alloc_va(uint64 size, const char *tag) {
+    uint64 pa = memblock_zalloc(size, 8);
     if (pa == 0) {
         PR_ERROR("[NUMA] memblock_alloc failed for %s (size=%lu)\n", tag, size);
         while (1) asm_hlt();
@@ -148,30 +147,26 @@ static void numa_alloc_tables(uint32 nr_nodes, uint32 mem_cap) {
     numa_info.numa_mem_count    = 0U;
 
     /* 1. 分配并清零在线节点位图 */
-    numa_info.online_bitmap = (uint64 *)numa_memblock_alloc_va(
-        (uint64)bitmap_words * sizeof(uint64), 8ULL, "online_bitmap");
+    numa_info.online_bitmap = (uint64 *)numa_memblock_alloc_va((uint64)bitmap_words * sizeof(uint64), "online_bitmap");
     for (uint32 i = 0U; i < bitmap_words; i++) {
         numa_info.online_bitmap[i] = 0ULL;
     }
 
     /* 2. 分配并初始化 逻辑 CPU -> 逻辑 NUMA 映射表（uint32 节点 ID） */
-    numa_info.cpu_lid_to_numa_map = (uint32 *)numa_memblock_alloc_va(
-        (uint64)nr_cpus * sizeof(uint32), 8ULL, "cpu_lid_to_numa_map");
+    numa_info.cpu_lid_to_numa_map = (uint32 *)numa_memblock_alloc_va((uint64)nr_cpus * sizeof(uint32), "cpu_lid_to_numa_map");
     for (uint32 i = 0U; i < nr_cpus; i++) {
         numa_info.cpu_lid_to_numa_map[i] = NUMA_NO_NODE;
     }
 
     /* 3. 分配并初始化 逻辑 Node -> 物理 Proximity Domain 映射表 */
-    numa_info.phys_domain_table = (uint32 *)numa_memblock_alloc_va(
-        (uint64)nr_nodes * sizeof(uint32), 8ULL, "phys_domain_table");
+    numa_info.phys_domain_table = (uint32 *)numa_memblock_alloc_va((uint64)nr_nodes * sizeof(uint32), "phys_domain_table");
     for (uint32 i = 0U; i < nr_nodes; i++) {
         numa_info.phys_domain_table[i] = 0xFFFFFFFFU;
     }
 
     /* 4. 分配并初始化一维扁平距离矩阵（默认扁平拓扑：本地 10 / 远端 20） */
     uint64 dist_bytes = (uint64)nr_nodes * (uint64)nr_nodes * sizeof(uint8);
-    numa_info.numa_distance = (uint8 *)numa_memblock_alloc_va(
-        dist_bytes, 8ULL, "numa_distance");
+    numa_info.numa_distance = numa_memblock_alloc_va(dist_bytes, "numa_distance");
     for (uint32 i = 0U; i < nr_nodes; i++) {
         for (uint32 j = 0U; j < nr_nodes; j++) {
             numa_info.numa_distance[(uint64)i * (uint64)nr_nodes + (uint64)j] =
@@ -181,8 +176,7 @@ static void numa_alloc_tables(uint32 nr_nodes, uint32 mem_cap) {
 
     /* 5. 按需分配 SRAT 物理内存区间记录表 */
     if (mem_cap > 0U) {
-        numa_info.numa_mem_region = (numa_mem_region_t *)numa_memblock_alloc_va(
-            (uint64)mem_cap * sizeof(numa_mem_region_t), 8ULL, "numa_mem_region");
+        numa_info.numa_mem_region = numa_memblock_alloc_va((uint64)mem_cap * sizeof(numa_mem_region_t), "numa_mem_region");
     } else {
         numa_info.numa_mem_region = NULL;
     }
