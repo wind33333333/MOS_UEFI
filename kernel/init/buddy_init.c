@@ -1,5 +1,4 @@
 #include "buddy.h"
-#include "buddy_init.h"
 #include "../mm/percpu.h"
 #include "memblock_init.h"
 #include "../mm/pmm.h"

@@ -1,7 +1,6 @@
 #include "../include/moslib.h"
 #include "memblock_init.h"
 #include "vmm_init.h"
-#include "buddy_init.h"
 #include "kpt_init.h"
 #include "vmalloc_init.h"
 #include "uefi_init.h"

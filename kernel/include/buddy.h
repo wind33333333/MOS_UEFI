@@ -140,6 +140,8 @@ static inline page_t *compound_head(page_t *page) {
     return page;
 }
 
+void buddy_system_init(void);
+
 page_t *buddy_alloc_pages_node(uint32 order, uint8 target_nid);
 
 static inline page_t *buddy_alloc_pages(uint32 order) {
