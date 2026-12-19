@@ -2,7 +2,7 @@
 #include "printk.h"
 
 /* 内部初始化原语与内置 9 档 kmalloc 缓存池声明（定义于 slub.c） */
-extern boolean      slub_init_cache(const char *cache_name, kmem_cache_t *cache, uint32 object_size);
+extern boolean      kmem_cache_init(const char *cache_name, kmem_cache_t *cache, uint32 object_size);
 extern kmem_cache_t kmalloc_cache[KMALLOC_CACHE_SIZE];
 extern const char  *kmalloc_name[KMALLOC_CACHE_SIZE];
 
@@ -26,7 +26,7 @@ void slub_init(void) {
     /* 逐档格式化 8, 16, 32, 64, 128, 256, 512, 1K, 2K 通用池 */
     uint32 object_size = 8U;
     for (uint32 i = 0U; i < KMALLOC_CACHE_SIZE; i++) {
-        if (!slub_init_cache(kmalloc_name[i], &kmalloc_cache[i], object_size)) {
+        if (!kmem_cache_init(kmalloc_name[i], &kmalloc_cache[i], object_size)) {
             PR_ERROR("PANIC: Failed to initialize %s\n", kmalloc_name[i]);
             while (1) asm_hlt();
         }

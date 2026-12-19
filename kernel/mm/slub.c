@@ -4,24 +4,6 @@
 #include "../include/buddy.h"
 #include "printk.h"
 
-/* =========================================================================
- * 0. 内置 9 档通用 kmalloc 缓存池（8 B ~ 2 KB，全系纯 order=0 单 4 KB 页）
- * ========================================================================= */
-
-/** 静态控制块数组，彻底消除根级 kmem_cache 自举依赖 */
-kmem_cache_t kmalloc_cache[KMALLOC_CACHE_SIZE];
-
-const char *kmalloc_name[KMALLOC_CACHE_SIZE] = {
-    "kmalloc-8",  "kmalloc-16",  "kmalloc-32",  "kmalloc-64", "kmalloc-128",
-    "kmalloc-256","kmalloc-512", "kmalloc-1k",  "kmalloc-2k"
-};
-
-/* =========================================================================
- * 1. 内部辅助原语
- * ========================================================================= */
-
-static inline void   *page_to_va(page_t *page) { return pa_to_va(page_to_pa(page)); }
-static inline page_t *va_to_page(void *va)     { return pa_to_page(va_to_pa(va)); }
 
 /**
  * @brief 将请求对象大小向上取整至 >= 8 B 的最小 2 次幂
@@ -36,31 +18,6 @@ static inline uint32 object_size_align(uint32 object_size) {
     return 1U << (32U - (uint32)asm_lzcnt((uint64)(object_size - 1U) << 32));
 }
 
-/**
- * @brief 将 <= 2048 B 的请求尺寸 O(1) 映射至 kmalloc_cache[0..8] 档位下标
- *
- * 映射关系：8->0, 16->1, 32->2, 64->3, 128->4, 256->5, 512->6, 1024->7, 2048->8。
- *
- * @param size 请求字节数（1 .. 2048）
- * @return uint32 档位下标（0 .. 8）
- */
-static inline uint32 kmalloc_index(uint64 size) {
-    uint32 aligned = object_size_align((uint32)size);
-    return (uint32)asm_tzcnt((uint64)aligned) - 3U;
-}
-
-/**
- * @brief 将 > 2048 B 的大块请求尺寸 O(1) 换算为 Buddy 分配阶数 order
- *
- * 映射关系：2049..4096 B -> order 0（命中 Buddy PCP）；4097..8192 B -> order 1；依此类推。
- *
- * @param size 请求字节数（2049 .. KMALLOC_MAX_SIZE）
- * @return uint32 Buddy 页块阶数 order
- */
-static inline uint32 kmalloc_large_order(uint64 size) {
-    uint64 pages = (size + PAGE_4K_SIZE - 1ULL) >> 12;
-    return (pages <= 1ULL) ? 0U : (64U - (uint32)asm_lzcnt(pages - 1ULL));
-}
 
 /**
  * @brief 将一整张 4 KB 页按 obj_size 步长串联成嵌入式单向空闲链表
@@ -91,7 +48,7 @@ static inline void free_list_init(void *start_ptr, uint32 obj_size, uint32 obj_c
  * @param object_size 原始对象字节数（须在 1 .. 2048 B 之间）
  * @return boolean    初始化成功返回 TRUE，参数越界或 alloc_percpu OOM 返回 FALSE
  */
-boolean slub_init_cache(const char *cache_name, kmem_cache_t *cache, uint32 object_size) {
+boolean kmem_cache_init(const char *cache_name, kmem_cache_t *cache, uint32 object_size) {
     if (cache == NULL || object_size == 0U || object_size > SLUB_MAX_OBJECT_SIZE) {
         return FALSE;
     }
@@ -130,6 +87,92 @@ boolean slub_init_cache(const char *cache_name, kmem_cache_t *cache, uint32 obje
 
     return TRUE;
 }
+
+/**
+ * @brief 创建自定义 SLUB 对象缓存池（最大支持 2048 B）
+ *
+ * 控制块直接通过 kmalloc(sizeof(kmem_cache_t)) 分配（<=2KB 走 kmalloc-2k，>2KB 自动走 Buddy）。
+ *
+ * @param cache_name  缓存池名称
+ * @param object_size 单个对象字节数（1 .. 2048 B）
+ * @return kmem_cache_t* 成功返回控制块指针，参数非法或 OOM 返回 NULL
+ */
+kmem_cache_t *kmem_cache_create(const char *cache_name, uint32 object_size) {
+    if (object_size == 0U || object_size > SLUB_MAX_OBJECT_SIZE) {
+        PR_ERROR("slub: kmem_cache_create '%s' invalid size %u (max %u)\n",
+                 cache_name ? cache_name : "?", object_size, SLUB_MAX_OBJECT_SIZE);
+        return NULL;
+    }
+
+    kmem_cache_t *cache = (kmem_cache_t *)kmalloc(sizeof(kmem_cache_t));
+    if (cache == NULL) {
+        return NULL;
+    }
+
+    if (!kmem_cache_init(cache_name, cache, object_size)) {
+        kfree(cache);
+        return NULL;
+    }
+
+    return cache;
+}
+
+/**
+ * @brief 销毁由 kmem_cache_create 创建的动态缓存池并回收全部物理页与 Per-CPU 槽位
+ *
+ * 注意：调用方必须确保该缓存池所有已分配对象均已归还且无并发访问；
+ *       禁止销毁内置的 kmalloc_cache[0..8] 静态控制块。
+ *
+ * @param cache 待销毁的动态缓存池指针
+ * @return int32 成功返回 0，非法或试图销毁内置池返回 -1
+ */
+int32 kmem_cache_destroy(kmem_cache_t *cache) {
+    if (cache == NULL ||
+        (cache >= &kmalloc_cache[0] && cache < &kmalloc_cache[KMALLOC_CACHE_SIZE])) {
+        return -1;
+    }
+
+    /* 1. 回收各核当前冻结独占的活跃 Slab 页 */
+    for (uint32 cpu = 0U; cpu < cpu_info.nr_possible_cpus; cpu++) {
+        kmem_cache_cpu_t *c = per_cpu_ptr(cache->cpu_slub, cpu);
+        if (c->page != NULL) {
+            page_t *p = c->page;
+            c->page     = NULL;
+            c->freelist = NULL;
+            p->flags      &= ~((1ULL << PG_SLUB) | (1ULL << PG_SLUB_FROZEN));
+            p->slub_cache  = NULL;
+            p->free_list   = NULL;
+            buddy_free_pages(p);
+        }
+    }
+
+    /* 2. 回收各 NUMA 节点 partial_list 中残留的所有 Slab 页 */
+    for (uint32 nid = 0U; nid < CONFIG_NUMA_NODES; nid++) {
+        kmem_cache_node_t *n = &cache->node[nid];
+        while (!list_empty(&n->partial_list)) {
+            page_t *p = CONTAINER_OF(n->partial_list.next, page_t, list);
+            list_del(&p->list);
+            n->nr_partial--;
+            p->flags      &= ~((1ULL << PG_SLUB) | (1ULL << PG_SLUB_FROZEN));
+            p->slub_cache  = NULL;
+            p->free_list   = NULL;
+            buddy_free_pages(p);
+        }
+    }
+
+    /* 3. 归还动态 Per-CPU 槽位与控制块自身 */
+    free_percpu(cache->cpu_slub);
+    kfree(cache);
+    return 0;
+}
+
+/* =========================================================================
+ * 1. 内部辅助原语
+ * ========================================================================= */
+
+static inline void   *page_to_va(page_t *page) { return pa_to_va(page_to_pa(page)); }
+static inline page_t *va_to_page(void *va)     { return pa_to_page(va_to_pa(va)); }
+
 
 /**
  * @brief 向指定 NUMA 节点 Buddy 申请一张全新 order=0 (4 KB) 页并切分为 SLUB 对象链
@@ -407,6 +450,46 @@ int32 kmem_cache_free(kmem_cache_t *cache, void *object) {
 }
 
 /* =========================================================================
+ * 0. 内置 9 档通用 kmalloc 缓存池（8 B ~ 2 KB，全系纯 order=0 单 4 KB 页）
+ * ========================================================================= */
+
+/** 静态控制块数组，彻底消除根级 kmem_cache 自举依赖 */
+kmem_cache_t kmalloc_cache[KMALLOC_CACHE_SIZE];
+
+const char *kmalloc_name[KMALLOC_CACHE_SIZE] = {
+    "kmalloc-8",  "kmalloc-16",  "kmalloc-32",  "kmalloc-64", "kmalloc-128",
+    "kmalloc-256","kmalloc-512", "kmalloc-1k",  "kmalloc-2k"
+};
+
+
+/**
+ * @brief 将 <= 2048 B 的请求尺寸 O(1) 映射至 kmalloc_cache[0..8] 档位下标
+ *
+ * 映射关系：8->0, 16->1, 32->2, 64->3, 128->4, 256->5, 512->6, 1024->7, 2048->8。
+ *
+ * @param size 请求字节数（1 .. 2048）
+ * @return uint32 档位下标（0 .. 8）
+ */
+static inline uint32 kmalloc_index(uint64 size) {
+    uint32 aligned = object_size_align((uint32)size);
+    return (uint32)asm_tzcnt((uint64)aligned) - 3U;
+}
+
+/**
+ * @brief 将 > 2048 B 的大块请求尺寸 O(1) 换算为 Buddy 分配阶数 order
+ *
+ * 映射关系：2049..4096 B -> order 0（命中 Buddy PCP）；4097..8192 B -> order 1；依此类推。
+ *
+ * @param size 请求字节数（2049 .. KMALLOC_MAX_SIZE）
+ * @return uint32 Buddy 页块阶数 order
+ */
+static inline uint32 kmalloc_large_order(uint64 size) {
+    uint64 pages = (size + PAGE_4K_SIZE - 1ULL) >> 12;
+    return (pages <= 1ULL) ? 0U : (64U - (uint32)asm_lzcnt(pages - 1ULL));
+}
+
+
+/* =========================================================================
  * 3. 通用 kmalloc / kmalloc_node / kfree 与动态缓存池管理接口
  * ========================================================================= */
 
@@ -487,80 +570,3 @@ int32 kfree(void *va) {
     return 0;
 }
 
-/**
- * @brief 创建自定义 SLUB 对象缓存池（最大支持 2048 B）
- *
- * 控制块直接通过 kmalloc(sizeof(kmem_cache_t)) 分配（<=2KB 走 kmalloc-2k，>2KB 自动走 Buddy）。
- *
- * @param cache_name  缓存池名称
- * @param object_size 单个对象字节数（1 .. 2048 B）
- * @return kmem_cache_t* 成功返回控制块指针，参数非法或 OOM 返回 NULL
- */
-kmem_cache_t *kmem_cache_create(const char *cache_name, uint32 object_size) {
-    if (object_size == 0U || object_size > SLUB_MAX_OBJECT_SIZE) {
-        PR_ERROR("slub: kmem_cache_create '%s' invalid size %u (max %u)\n",
-                 cache_name ? cache_name : "?", object_size, SLUB_MAX_OBJECT_SIZE);
-        return NULL;
-    }
-
-    kmem_cache_t *cache = (kmem_cache_t *)kmalloc(sizeof(kmem_cache_t));
-    if (cache == NULL) {
-        return NULL;
-    }
-
-    if (!slub_init_cache(cache_name, cache, object_size)) {
-        kfree(cache);
-        return NULL;
-    }
-
-    return cache;
-}
-
-/**
- * @brief 销毁由 kmem_cache_create 创建的动态缓存池并回收全部物理页与 Per-CPU 槽位
- *
- * 注意：调用方必须确保该缓存池所有已分配对象均已归还且无并发访问；
- *       禁止销毁内置的 kmalloc_cache[0..8] 静态控制块。
- *
- * @param cache 待销毁的动态缓存池指针
- * @return int32 成功返回 0，非法或试图销毁内置池返回 -1
- */
-int32 kmem_cache_destroy(kmem_cache_t *cache) {
-    if (cache == NULL ||
-        (cache >= &kmalloc_cache[0] && cache < &kmalloc_cache[KMALLOC_CACHE_SIZE])) {
-        return -1;
-    }
-
-    /* 1. 回收各核当前冻结独占的活跃 Slab 页 */
-    for (uint32 cpu = 0U; cpu < cpu_info.nr_possible_cpus; cpu++) {
-        kmem_cache_cpu_t *c = per_cpu_ptr(cache->cpu_slub, cpu);
-        if (c->page != NULL) {
-            page_t *p = c->page;
-            c->page     = NULL;
-            c->freelist = NULL;
-            p->flags      &= ~((1ULL << PG_SLUB) | (1ULL << PG_SLUB_FROZEN));
-            p->slub_cache  = NULL;
-            p->free_list   = NULL;
-            buddy_free_pages(p);
-        }
-    }
-
-    /* 2. 回收各 NUMA 节点 partial_list 中残留的所有 Slab 页 */
-    for (uint32 nid = 0U; nid < CONFIG_NUMA_NODES; nid++) {
-        kmem_cache_node_t *n = &cache->node[nid];
-        while (!list_empty(&n->partial_list)) {
-            page_t *p = CONTAINER_OF(n->partial_list.next, page_t, list);
-            list_del(&p->list);
-            n->nr_partial--;
-            p->flags      &= ~((1ULL << PG_SLUB) | (1ULL << PG_SLUB_FROZEN));
-            p->slub_cache  = NULL;
-            p->free_list   = NULL;
-            buddy_free_pages(p);
-        }
-    }
-
-    /* 3. 归还动态 Per-CPU 槽位与控制块自身 */
-    free_percpu(cache->cpu_slub);
-    kfree(cache);
-    return 0;
-}
