@@ -1,48 +1,63 @@
+/**
+ * @file vmalloc.c
+ * @brief MOS_UEFI 离散虚拟内存与外设重映射子系统（增强红黑树 + 哨兵双向链表 + 同余大页对齐）
+ *
+ * 核心保障：
+ *   1. 全局哨兵链表 vmap_area_list：所有 VMA 按虚拟地址升序串入统一双向链表，
+ *      使用标准 list_add / list_add_tail 编织，彻底消除首次切割断链与漏合并隐患；
+ *   2. 事务安全切割：三段切割前先预分配全部所需 VMA 描述符，OOM 时零破坏安全返回 NULL；
+ *   3. 完整页内偏移支持：_ioremap() 与 memremap() 均向下对齐 4 KB 并保留页内偏移，
+ *      且所有映射 API 严格校验 vm_map_range() 返回值并执行失败回滚。
+ */
+
 #include "../include/vmalloc.h"
 #include "../include/buddy.h"
 #include "../include/slub.h"
 #include "../include/printk.h"
-
 
 extern vm_space_t kernel_space;
 
 /* ========================================================================== */
 /*                         VMA 虚拟内存区域属性标志位                         */
 /* ========================================================================== */
-#define VM_ALLOC            0x00000002 ///< 由 vmalloc() 分配的常规虚拟内存
-#define VM_MODULES          0x00000004 ///< 由 module_remap() 分配的内核模块执行区
-#define VM_IOREMAP          0x00000006 ///< 由 ioremap() 映射的外设寄存器区
 
+#define VM_ALLOC            0x00000002ULL /* 由 vmalloc() / vmalloc_reserve_vaddr() 分配 */
+#define VM_MODULES          0x00000004ULL /* 由 module_remap() 分配的内核模块执行区 */
+#define VM_IOREMAP          0x00000008ULL /* 由 ioremap() / memremap() 映射的设备或保留区 */
 
-// =========================================================================
-// 核心管理器：忙碌/空闲红黑树双轨制
-// =========================================================================
+/* ========================================================================== */
+/*                   核心管理器：忙碌/空闲红黑树 + 全局地址序链表              */
+/* ========================================================================== */
 
-rb_root_t used_vmap_area_root; // 记录已经被分配出去的虚拟内存块 (用于查找释放)
-rb_root_t free_vmap_area_root; // 记录目前可用的虚拟内存空闲块 (用于搜索分配)
+rb_root_t   used_vmap_area_root = { NULL }; /* 已分配忙碌虚拟区间红黑树（按 va_start 查找释放） */
+rb_root_t   free_vmap_area_root = { NULL }; /* 可用空闲虚拟区间增强红黑树（按 subtree_max_size 剪枝） */
+list_head_t vmap_area_list;                 /* 全局哨兵链表头：所有空闲/忙碌 VMA 按虚拟地址严格升序排列 */
 
+/* ========================================================================== */
+/*                        增强红黑树回调 (Augmented RB-Tree)                   */
+/* ========================================================================== */
 
 /**
  * @brief 重新计算并维护当前节点及其子树中的最大空闲块容量 (subtree_max_size)
- * @param exit 如果设为 TRUE，且发现计算后的 max 值未发生改变，则触发短路退出(提前终止向上传递)
+ *
+ * @param vmap_area 目标 VMA 节点
+ * @param exit      为 TRUE 且最大值未变化时短路退出，提前终止向上冒泡
+ * @return boolean  返回 TRUE 表示触发短路退出，无需继续向上传播
  */
 static boolean compute_max(vmap_area_t *vmap_area, boolean exit) {
     vmap_area_t *child;
-    rb_node_t *node = &vmap_area->rb_node;
-    uint64 max = vmap_area->va_end - vmap_area->va_start; // 默认自身大小就是最大值
+    rb_node_t   *node = &vmap_area->rb_node;
+    uint64       max  = vmap_area->va_end - vmap_area->va_start;
 
-    // 探测左子树，如果有更大的块，更新 max
     if (node->left) {
         child = CONTAINER_OF(node->left, vmap_area_t, rb_node);
         if (child->subtree_max_size > max) max = child->subtree_max_size;
     }
-    // 探测右子树，如果有更大的块，更新 max
     if (node->right) {
         child = CONTAINER_OF(node->right, vmap_area_t, rb_node);
         if (child->subtree_max_size > max) max = child->subtree_max_size;
     }
 
-    // 短路优化：如果向上冒泡的过程中发现值没有变化，说明更上层的祖先肯定也不受影响
     if (exit && vmap_area->subtree_max_size == max) return TRUE;
 
     vmap_area->subtree_max_size = max;
@@ -50,19 +65,17 @@ static boolean compute_max(vmap_area_t *vmap_area, boolean exit) {
 }
 
 /**
- * @brief 【回调】在红黑树发生旋转时，修复增强数据
+ * @brief 【回调】红黑树旋转后修复增强数据
  */
 static void vmap_area_augment_rotate(rb_node_t *old_node, rb_node_t *new_node) {
     vmap_area_t *old_vmap = CONTAINER_OF(old_node, vmap_area_t, rb_node);
     vmap_area_t *new_vmap = CONTAINER_OF(new_node, vmap_area_t, rb_node);
-    // 旋转后，新父节点继承了老父节点的子树总范围
     new_vmap->subtree_max_size = old_vmap->subtree_max_size;
-    // 老节点降级为子节点，需要重新计算它自己的最大值
     compute_max(old_vmap, FALSE);
 }
 
 /**
- * @brief 【回调】在红黑树节点被后继者替换时，复制增强数据
+ * @brief 【回调】节点被后继者替换时复制增强数据
  */
 static void vmap_area_augment_copy(rb_node_t *old_node, rb_node_t *new_node) {
     vmap_area_t *old_vmap = CONTAINER_OF(old_node, vmap_area_t, rb_node);
@@ -71,33 +84,32 @@ static void vmap_area_augment_copy(rb_node_t *old_node, rb_node_t *new_node) {
 }
 
 /**
- * @brief 【回调】当节点自身大小改变或发生插入删除时，自底向上冒泡修复增强数据
+ * @brief 【回调】节点插入、删除或区间变更后自底向上冒泡更新 subtree_max_size
  */
 static void vmap_area_augment_propagate(rb_node_t *start_node, rb_node_t *stop_node) {
     while (start_node != stop_node) {
         vmap_area_t *vmap_area = CONTAINER_OF(start_node, vmap_area_t, rb_node);
-        // 如果 compute_max 返回 TRUE，触发短路优化，停止向上传播
         if (compute_max(vmap_area, TRUE)) break;
         start_node = rb_parent(start_node);
     }
 }
 
 rb_augment_callbacks_f vmap_area_augment_callbacks = {
-    .rotate = vmap_area_augment_rotate,
-    .copy = vmap_area_augment_copy,
+    .rotate    = vmap_area_augment_rotate,
+    .copy      = vmap_area_augment_copy,
     .propagate = vmap_area_augment_propagate
-}; // 增强红黑树的回调操作集
+};
 
-// =========================================================================
-// 树节点调度基础操作
-// =========================================================================
+/* ========================================================================== */
+/*                           树节点调度基础操作                               */
+/* ========================================================================== */
 
 /**
- * @brief 将一个 VMA 区块插入指定的红黑树中 (按虚拟基址 va_start 排序)
+ * @brief 将一个 VMA 区块按虚拟基址 va_start 插入指定红黑树
  */
 void insert_vmap_area(rb_root_t *root, vmap_area_t *vmap_area, rb_augment_callbacks_f *augment) {
-    rb_node_t **link = &root->rb_node;
-    rb_node_t *parent = NULL;
+    rb_node_t **link   = &root->rb_node;
+    rb_node_t  *parent = NULL;
 
     while (*link) {
         parent = *link;
@@ -107,108 +119,101 @@ void insert_vmap_area(rb_root_t *root, vmap_area_t *vmap_area, rb_augment_callba
         } else if (vmap_area->va_start > curr->va_start) {
             link = &parent->right;
         } else {
-            // 理论上不可能发生：虚拟地址区间绝对互斥
-            PR_ERROR("FATAL: VMA overlap detected at %#lx!", vmap_area->va_start);
+            PR_ERROR("FATAL: VMA overlap detected at %#lx!\n", vmap_area->va_start);
             return;
         }
     }
-    // 调用底层红黑树接口执行插入，并触发着色平衡
     rb_insert(root, &vmap_area->rb_node, parent, link, augment);
 }
 
 /**
- * @brief 将一个 VMA 区块从指定的红黑树中剥离
+ * @brief 将一个 VMA 区块从指定红黑树中剥离
  */
-static inline void erase_vmap_area(rb_root_t *root, vmap_area_t *vmap_area, rb_augment_callbacks_f *augment) {
+static inline void erase_vmap_area(rb_root_t *root, vmap_area_t *vmap_area,
+                                   rb_augment_callbacks_f *augment) {
     rb_erase(root, &vmap_area->rb_node, augment);
 }
 
 /**
- * @brief 实例化 VMA 描述符 (修复未初始化悬空指针)
+ * @brief 分配并初始化一个 VMA 描述符（带 OOM 判空保护）
+ *
+ * @return vmap_area_t* 成功返回描述符指针，SLUB OOM 返回 NULL
  */
 vmap_area_t *create_vmap_area(uint64 va_start, uint64 va_end, uint64 flags) {
-    vmap_area_t *vmap = kmalloc(sizeof(vmap_area_t));
-    vmap->va_start = va_start;
-    vmap->va_end = va_end;
-    vmap->flags = flags;
-    vmap->subtree_max_size = 0;
+    vmap_area_t *vmap = (vmap_area_t *)kmalloc(sizeof(vmap_area_t));
+    if (vmap == NULL) {
+        return NULL;
+    }
 
-    // 强制赋予初始安全值，杜绝野指针
-    vmap->list.next = NULL;
-    vmap->list.prev = NULL;
+    vmap->va_start         = va_start;
+    vmap->va_end           = va_end;
+    vmap->flags            = flags;
+    vmap->subtree_max_size = 0ULL;
     list_head_init(&vmap->list);
 
     return vmap;
 }
 
 static inline uint64 get_subtree_max_size(rb_node_t *node) {
-    if (!node) return 0;
+    if (!node) return 0ULL;
     return (CONTAINER_OF(node, vmap_area_t, rb_node))->subtree_max_size;
 }
 
-static inline uint64 get_va_start(rb_node_t *node) {
-    if (!node) return 0xFFFFFFFFFFFFFFFFULL;
-    return (CONTAINER_OF(node, vmap_area_t, rb_node))->va_start;
-}
-
-// =========================================================================
-// 核心分配与搜索切分引擎
-// =========================================================================
+/* ========================================================================== */
+/*                           核心搜索与事务切分引擎                            */
+/* ========================================================================== */
 
 /**
- * @brief 终极修复版：同余寻址算法 (Congruence Alignment)
- * @note  目标是找出一个虚拟地址 VA，使得 (VA % align) == align_offset，且 VA >= addr。
- *        这是支持硬件大页映射（PA 和 VA 必须处于相同 2M/1G 偏移行列）的核心数学支撑。
+ * @brief 同余对齐算法：求满足 (VA % align) == align_offset 且 VA >= addr 的最小虚拟地址
+ *
+ * 用于硬件大页同余着色（保证 VA 与 PA 处于相同的 2M / 1G 页内偏移，触发 VMM 自动升阶）。
  */
 static inline uint64 get_align_offset_va(uint64 addr, uint64 align, uint64 align_offset) {
-    align_offset &= (align - 1);           // 确保传入的期望偏移合法
-    uint64 current_offset = addr & (align - 1); // 提取当前地址的对齐偏移
+    align_offset &= (align - 1ULL);
+    uint64 current_offset = addr & (align - 1ULL);
 
-    // 如果当前地址的偏离度还在期望值以内，直接加上差距即可
     if (current_offset <= align_offset) {
         return addr - current_offset + align_offset;
     } else {
-        // 如果已经错过了目标偏移，只能跨入下一个对齐周期 (加上一整个 align 步长)
         return addr - current_offset + align + align_offset;
     }
 }
 
 /**
- * @brief 最佳适应搜索算法 (修复“大容量诱骗陷阱”)
+ * @brief 最低地址最佳适应搜索（利用增强红黑树 subtree_max_size 实现 O(log N) 剪枝）
  */
 static inline vmap_area_t *find_vmap_lowest_match(uint64 min_addr, uint64 max_addr,
                                                   uint64 size, uint64 align, uint64 align_offset) {
-    rb_node_t *node = free_vmap_area_root.rb_node;
-    vmap_area_t *vmap_area, *best_vmap_area = NULL;
-    uint64 best_va_start = 0xFFFFFFFFFFFFFFFFUL;
+    rb_node_t   *node           = free_vmap_area_root.rb_node;
+    vmap_area_t *best_vmap_area = NULL;
+    uint64       best_va_start  = 0xFFFFFFFFFFFFFFFFULL;
 
     while (node) {
-        vmap_area = CONTAINER_OF(node, vmap_area_t, rb_node);
+        vmap_area_t *vmap_area = CONTAINER_OF(node, vmap_area_t, rb_node);
 
         uint64 search_start = (vmap_area->va_start > min_addr) ? vmap_area->va_start : min_addr;
         uint64 candidate_va = get_align_offset_va(search_start, align, align_offset);
         uint64 align_va_end = candidate_va + size;
 
-        // 1. 记录最佳候选项
-        if (candidate_va >= min_addr && align_va_end <= max_addr && align_va_end <= vmap_area->va_end) {
+        /* 1. 合法性检查（含无符号溢出防护）并更新最低地址候选 */
+        if (align_va_end >= candidate_va &&
+            candidate_va >= min_addr &&
+            align_va_end <= max_addr &&
+            align_va_end <= vmap_area->va_end) {
             if (best_va_start > candidate_va) {
-                best_va_start = candidate_va;
+                best_va_start  = candidate_va;
                 best_vmap_area = vmap_area;
             }
         }
 
-        // 2. 🌟 决定下一步往哪搜 (彻底修复大容量诱惑陷阱)
-        // 只有当左子树存在、容量足够，并且【左子树的区间可能落在 min_addr 之后】时，才去左子树！
-        // 因为红黑树按 va_start 排序，左子树的所有节点 va_start 必定 < 当前 vmap_area->va_start。
-        // 如果当前的 va_start <= min_addr，说明左侧的所有节点必定也 < min_addr，去了也是白去！
+        /* 2. 只有当左子树容量足够且可能落在 min_addr 之后时才下探左子树 */
         if (vmap_area->va_start > min_addr && get_subtree_max_size(node->left) >= size) {
             node = node->left;
         } else {
-            // 左边没戏，且当前已经找到了一个合法解，说明这个解已经是最低地址了，直接斩断搜索！
-            if (best_va_start != 0xFFFFFFFFFFFFFFFFUL) {
+            /* 左边无更低地址解；若当前已有合法候选则即为全局最低地址，直接终止 */
+            if (best_va_start != 0xFFFFFFFFFFFFFFFFULL) {
                 break;
             }
-            // 否则只能去右子树碰碰运气
             node = node->right;
         }
     }
@@ -216,363 +221,379 @@ static inline vmap_area_t *find_vmap_lowest_match(uint64 min_addr, uint64 max_ad
 }
 
 /**
- * @brief 区块切割手术刀 (追加底层双向链表的 NULL 安全编织)
+ * @brief 从选定的空闲块 vmap_area 中精准切割出 [align_va_start, align_va_end)
+ *
+ * 工程保障：
+ *   1. 先完成全部 kmalloc 分配，确认无 OOM 后再修改原节点与红黑树，杜绝半修改破坏；
+ *   2. 统一使用标准双向链表原语 list_add / list_add_tail 接入全局哨兵链表 vmap_area_list，
+ *      严格维持所有 VMA 按虚拟地址升序链接。
+ *
+ * @return vmap_area_t* 成功返回切割出的目标 VMA（已从空闲树脱离），OOM 返回 NULL
  */
-static inline vmap_area_t *split_vmap_area(vmap_area_t *vmap_area, uint64 size, uint64 align, uint64 align_offset) {
-    uint64 align_va_start = get_align_offset_va(vmap_area->va_start, align, align_offset);
-    uint64 align_va_end = align_va_start + size;
+static vmap_area_t *split_vmap_area(vmap_area_t *vmap_area, uint64 min_addr,
+                                    uint64 size, uint64 align, uint64 align_offset) {
+    uint64 search_start   = (vmap_area->va_start > min_addr) ? vmap_area->va_start : min_addr;
+    uint64 align_va_start = get_align_offset_va(search_start, align, align_offset);
+    uint64 align_va_end   = align_va_start + size;
 
+    /* 情况 1：完全贴合整块，直接从空闲树摘除复用，链表位置保持不变 */
     if (align_va_start == vmap_area->va_start && align_va_end == vmap_area->va_end) {
         erase_vmap_area(&free_vmap_area_root, vmap_area, &vmap_area_augment_callbacks);
         return vmap_area;
     }
-    else if (align_va_start == vmap_area->va_start) {
-        vmap_area_t *new_vmap = create_vmap_area(align_va_start, align_va_end, vmap_area->flags);
+
+    /* 情况 2：头部切分（[new_vmap] | [vmap_area 剩余右侧]） */
+    if (align_va_start == vmap_area->va_start) {
+        vmap_area_t *new_vmap = create_vmap_area(align_va_start, align_va_end, 0ULL);
+        if (new_vmap == NULL) return NULL;
+
         vmap_area->va_start = align_va_end;
         vmap_area_augment_propagate(&vmap_area->rb_node, NULL);
 
-        // 安全编织 (防止 vmap_area 是孤立节点)
-        new_vmap->list.prev = vmap_area->list.prev;
-        new_vmap->list.next = &vmap_area->list;
-        if (vmap_area->list.prev && vmap_area->list.prev != &vmap_area->list) {
-            vmap_area->list.prev->next = &new_vmap->list;
-        }
-        vmap_area->list.prev = &new_vmap->list;
+        /* 将 new_vmap 插入 vmap_area 之前（list_add_tail 语义：插在目标节点前驱位置） */
+        list_add_tail(&new_vmap->list, &vmap_area->list);
         return new_vmap;
     }
-    else if (align_va_end == vmap_area->va_end) {
-        vmap_area_t *new_vmap = create_vmap_area(align_va_start, align_va_end, vmap_area->flags);
-        vmap_area->va_end = align_va_start;
-        vmap_area_augment_propagate(&vmap_area->rb_node, NULL);
 
-        new_vmap->list.next = vmap_area->list.next;
-        new_vmap->list.prev = &vmap_area->list;
-        if (vmap_area->list.next && vmap_area->list.next != &vmap_area->list) {
-            vmap_area->list.next->prev = &new_vmap->list;
-        }
-        vmap_area->list.next = &new_vmap->list;
-        return new_vmap;
-    }
-    else {
-        vmap_area_t *right_free = create_vmap_area(align_va_end, vmap_area->va_end, vmap_area->flags);
-        insert_vmap_area(&free_vmap_area_root, right_free, &vmap_area_augment_callbacks);
+    /* 情况 3：尾部切分（[vmap_area 剩余左侧] | [new_vmap]） */
+    if (align_va_end == vmap_area->va_end) {
+        vmap_area_t *new_vmap = create_vmap_area(align_va_start, align_va_end, 0ULL);
+        if (new_vmap == NULL) return NULL;
 
         vmap_area->va_end = align_va_start;
         vmap_area_augment_propagate(&vmap_area->rb_node, NULL);
 
-        vmap_area_t *new_vmap = create_vmap_area(align_va_start, align_va_end, vmap_area->flags);
-
-        right_free->list.next = vmap_area->list.next;
-        right_free->list.prev = &new_vmap->list;
-        if (vmap_area->list.next && vmap_area->list.next != &vmap_area->list) {
-            vmap_area->list.next->prev = &right_free->list;
-        }
-
-        new_vmap->list.next = &right_free->list;
-        new_vmap->list.prev = &vmap_area->list;
-        vmap_area->list.next = &new_vmap->list;
+        /* 将 new_vmap 插入 vmap_area 之后 */
+        list_add(&new_vmap->list, &vmap_area->list);
         return new_vmap;
     }
+
+    /* 情况 4：中部三段切分（[vmap_area 左侧] | [new_vmap 目标] | [right_free 右侧]） */
+    vmap_area_t *new_vmap   = create_vmap_area(align_va_start, align_va_end, 0ULL);
+    vmap_area_t *right_free = create_vmap_area(align_va_end, vmap_area->va_end, 0ULL);
+    if (new_vmap == NULL || right_free == NULL) {
+        /* 任一分配失败即完整回滚，保证空闲树与链表 100% 未受污染 */
+        if (new_vmap != NULL)   kfree(new_vmap);
+        if (right_free != NULL) kfree(right_free);
+        return NULL;
+    }
+
+    /* 先收缩左侧原块并冒泡更新最大容量，再将右侧剩余空闲块挂入空闲树 */
+    vmap_area->va_end = align_va_start;
+    vmap_area_augment_propagate(&vmap_area->rb_node, NULL);
+    insert_vmap_area(&free_vmap_area_root, right_free, &vmap_area_augment_callbacks);
+
+    /* 按升序依次编织：vmap_area <-> new_vmap <-> right_free */
+    list_add(&new_vmap->list, &vmap_area->list);
+    list_add(&right_free->list, &new_vmap->list);
+    return new_vmap;
 }
 
 /**
- * @brief 执行底层 VMA 分配，并强制追加 Guard Hole (警戒隔离页)
+ * @brief 分配一段带尾部 4 KB 警戒隔离页（Guard Hole）的虚拟区间并挂入忙碌树
  */
-static vmap_area_t *alloc_vmap_area(uint64 va_start, uint64 va_end, uint64 size, uint64 align, uint64 align_offset, uint64 flags) {
-    // 🌟 架构防线：每次分配多要 4KB 的虚无空间作为护城河。
-    // 这 4KB 永远不会建立物理映射，一旦驱动发生越界写，会立刻触发缺页异常死机，
-    // 而不是静默地污染相邻虚拟区域的数据。
+static vmap_area_t *alloc_vmap_area(uint64 va_start, uint64 va_end, uint64 size,
+                                    uint64 align, uint64 align_offset, uint64 flags) {
+    /* 每次分配强制追加 4 KB 未映射警戒页，捕获驱动越界写 */
     uint64 real_size = size + PAGE_4K_SIZE;
+    if (real_size < size) return NULL;
 
     vmap_area_t *vmap = find_vmap_lowest_match(va_start, va_end, real_size, align, align_offset);
-    if (!vmap) return NULL; // OOM 或没有合适的块
+    if (vmap == NULL) return NULL;
 
-    // 执行精准切割
-    vmap = split_vmap_area(vmap, real_size, align, align_offset);
+    vmap = split_vmap_area(vmap, va_start, real_size, align, align_offset);
+    if (vmap == NULL) return NULL;
+
     vmap->flags = flags;
-
-    // 放入忙碌树
     insert_vmap_area(&used_vmap_area_root, vmap, NULL);
     return vmap;
 }
 
-// =========================================================================
-// 回收与碎片整理引擎
-// =========================================================================
+/* ========================================================================== */
+/*                           回收与相邻碎片合并引擎                            */
+/* ========================================================================== */
 
 /**
- * @brief 尝试与前后相邻的空闲区块融为一体 (消除外部碎片)
+ * @brief 沿着全局哨兵链表  尝试与左右相邻空闲块融合，消vmap_area_list除外部碎片
  */
 static inline void merge_free_vmap_area(vmap_area_t *vmap) {
-    vmap_area_t *tmp;
-
-    // =========================================================
-    // 1. 尝试向左吞噬 (与前面的空闲块合并)
-    // =========================================================
-    tmp = CONTAINER_OF(vmap->list.prev, vmap_area_t, list);
-
-    // 核心安全防线：
-    // a) tmp != vmap: 防止当系统只有一个 VMA 时，自己把自己吞噬
-    // b) tmp->flags == 0: 【绝对真理】只有 flags 为 0 的块才是纯正的空闲块！
-    // c) 虚拟地址严丝合缝
-    if (tmp != vmap && tmp->flags == 0 && vmap->va_start == tmp->va_end) {
-        vmap->va_start = tmp->va_start;
-        list_del(&tmp->list);
-        // 从空闲树中抹除被吞并的左侧节点
-        erase_vmap_area(&free_vmap_area_root, tmp, &vmap_area_augment_callbacks);
-        kfree(tmp); // 回收 VMA 描述符本身的内存
+    /* 1. 尝试向左合并（跳过哨兵头 vmap_area_list） */
+    if (vmap->list.prev != &vmap_area_list) {
+        vmap_area_t *prev_vmap = CONTAINER_OF(vmap->list.prev, vmap_area_t, list);
+        if (prev_vmap->flags == 0ULL && prev_vmap->va_end == vmap->va_start) {
+            vmap->va_start = prev_vmap->va_start;
+            list_del(&prev_vmap->list);
+            erase_vmap_area(&free_vmap_area_root, prev_vmap, &vmap_area_augment_callbacks);
+            kfree(prev_vmap);
+        }
     }
 
-    // =========================================================
-    // 2. 尝试向右吞噬 (与后面的空闲块合并)
-    // =========================================================
-    tmp = CONTAINER_OF(vmap->list.next, vmap_area_t, list);
-
-    if (tmp != vmap && tmp->flags == 0 && vmap->va_end == tmp->va_start) {
-        vmap->va_end = tmp->va_end;
-        list_del(&tmp->list);
-        // 从空闲树中抹除被吞并的右侧节点
-        erase_vmap_area(&free_vmap_area_root, tmp, &vmap_area_augment_callbacks);
-        kfree(tmp);
+    /* 2. 尝试向右合并（跳过哨兵头 vmap_area_list） */
+    if (vmap->list.next != &vmap_area_list) {
+        vmap_area_t *next_vmap = CONTAINER_OF(vmap->list.next, vmap_area_t, list);
+        if (next_vmap->flags == 0ULL && vmap->va_end == next_vmap->va_start) {
+            vmap->va_end = next_vmap->va_end;
+            list_del(&next_vmap->list);
+            erase_vmap_area(&free_vmap_area_root, next_vmap, &vmap_area_augment_callbacks);
+            kfree(next_vmap);
+        }
     }
 }
+
 /**
- * @brief 将使用完毕的虚拟区间归还大自然
+ * @brief 将已释放的忙碌 VMA 从忙碌树摘除、合并相邻空闲块并归还空闲树
  */
 static void free_vmap_area(vmap_area_t *vmap) {
-    // 1. 从忙碌树中摘除
     erase_vmap_area(&used_vmap_area_root, vmap, NULL);
-
-    // 2. 尝试吞并周遭游散的空闲块
     merge_free_vmap_area(vmap);
-
-    // 3. 洗去一切忙碌属性，还原为纯净的空闲块
-    vmap->flags = 0;
-
-    // 4. 重新挂入空闲资源池供下次使用
+    vmap->flags = 0ULL;
     insert_vmap_area(&free_vmap_area_root, vmap, &vmap_area_augment_callbacks);
 }
 
 /**
- * @brief 通过虚拟地址在忙碌树中反查 VMA 描述符
+ * @brief 通过虚拟起始地址在忙碌树中反查 VMA 描述符
  */
 vmap_area_t *find_vmap_area(uint64 va_start) {
     rb_node_t *node = used_vmap_area_root.rb_node;
     while (node) {
         vmap_area_t *vmap = CONTAINER_OF(node, vmap_area_t, rb_node);
         if (vmap->va_start == va_start) return vmap;
-
-        // 二叉搜索：大了往左走，小了往右走
-        node = va_start > vmap->va_start ? node->right : node->left;
+        node = (va_start > vmap->va_start) ? node->right : node->left;
     }
-    return NULL; // 野指针拦截
+    return NULL;
 }
 
-// =========================================================================
-// 顶层 API 层：提供给系统驱动调用的终极接口
-// =========================================================================
+/* ========================================================================== */
+/*                    顶层 API 层：vmalloc / ioremap / memremap                */
+/* ========================================================================== */
 
+/**
+ * @brief 仅在 vmalloc 区域预留一段虚拟地址区间（不建立物理映射，供自定义映射子系统使用）
+ */
 uint64 vmalloc_reserve_vaddr(uint64 size) {
-    // 从 vmalloc 专属管辖区申请虚拟地址区间
-    vmap_area_t *vmap = alloc_vmap_area(vm_layout.vmalloc_start, vm_layout.vmalloc_end, size, PAGE_4K_SIZE, 0, VM_ALLOC);
-    if (!vmap) return 0;
-    return  vmap->va_start;
+    if (size == 0ULL) return 0ULL;
+    size = PAGE_4K_ALIGN(size);
+
+    vmap_area_t *vmap = alloc_vmap_area(vm_layout.vmalloc_start, vm_layout.vmalloc_end,
+                                        size, PAGE_4K_SIZE, 0ULL, VM_ALLOC);
+    if (vmap == NULL) return 0ULL;
+    return vmap->va_start;
 }
-
-void   vmalloc_release_vaddr(uint64 va, uint64 size) {
-
-}
-
 
 /**
- * @brief 分配一段逻辑连续、但物理离散的动态内存
+ * @brief 释放由 vmalloc_reserve_vaddr() 预留的纯虚拟地址区间
  */
-void *vmalloc(uint64 size) {
-    if (!size) return NULL;
-    size = PAGE_4K_ALIGN(size); // 保证基础对齐
+void vmalloc_release_vaddr(uint64 va, uint64 size) {
+    (void)size;
+    if (va == 0ULL) return;
 
-    // 从 vmalloc 专属管辖区申请虚拟地址区间
-    vmap_area_t *vmap = alloc_vmap_area(vm_layout.vmalloc_start, vm_layout.vmalloc_end, size, PAGE_4K_SIZE, 0, VM_ALLOC);
-    if (!vmap) return NULL;
-
-    uint64 va = vmap->va_start;
-    uint64 page_count = size >> PAGE_4K_SHIFT;
-
-    // 物理分配并逐页建立映射
-    while (page_count--) {
-        page_t *page = buddy_alloc_pages(0);
-        if (!page) {
-            // 🚨 极端情况：分配到一半物理内存枯竭，必须执行严谨的回滚清理！
-            vm_unmap_range(&kernel_space, vmap->va_start, va - vmap->va_start, UNMAP_FLAG_FREE_PHYS);
-            free_vmap_area(vmap);
-            return NULL;
-        }
-        vm_map_range(&kernel_space, va, page_to_pa(page), PAGE_4K_SIZE, PAGE_KERNEL_DATA_RW);
-        va += PAGE_4K_SIZE;
+    vmap_area_t *vmap = find_vmap_area(va);
+    if (vmap == NULL) {
+        PR_WARN("vmalloc_release_vaddr: unknown vaddr %#lx\n", va);
+        return;
     }
-    return (void*)vmap->va_start;
-}
-
-/**
- * @brief 释放由 vmalloc 申请的内存
- */
-void vfree(void *ptr) {
-    if (!ptr) return;
-    vmap_area_t *vmap = find_vmap_area((uint64)ptr);
-    if (!vmap) return;
-
-    // 🌟 卸载映射与物理内存时，务必排除尾部的那 4KB 警戒页 (Guard Hole)！
-    uint64 mapped_size = (vmap->va_end - vmap->va_start) - PAGE_4K_SIZE;
-
-    // 解除虚拟页表树映射，并将真金白银的物理帧归还底层 Buddy System
-    vm_unmap_range(&kernel_space, vmap->va_start, mapped_size, UNMAP_FLAG_FREE_PHYS);
-
-    // 摧毁并回收虚拟区间描述符
     free_vmap_area(vmap);
 }
 
 /**
- * @brief 贪心大页嗅探雷达
- * @note  根据目标物理区间长度和对齐情况，决断出最适合映射的大页层级(1G/2M/4K)。
+ * @brief 分配一段虚拟连续、物理离散的内核动态内存（OOM 或映射失败自动全量回滚）
+ */
+void *vmalloc(uint64 size) {
+    if (size == 0ULL) return NULL;
+    size = PAGE_4K_ALIGN(size);
+
+    vmap_area_t *vmap = alloc_vmap_area(vm_layout.vmalloc_start, vm_layout.vmalloc_end,
+                                        size, PAGE_4K_SIZE, 0ULL, VM_ALLOC);
+    if (vmap == NULL) return NULL;
+
+    uint64 va         = vmap->va_start;
+    uint64 page_count = size >> PAGE_4K_SHIFT;
+
+    while (page_count--) {
+        page_t *page = buddy_alloc_pages(0U);
+        if (page == NULL) {
+            goto rollback;
+        }
+
+        if (vm_map_range(&kernel_space, va, page_to_pa(page), PAGE_4K_SIZE,
+                         PAGE_KERNEL_DATA_RW) != VM_SUCCESS) {
+            buddy_free_pages(page);
+            goto rollback;
+        }
+        va += PAGE_4K_SIZE;
+    }
+    return (void *)vmap->va_start;
+
+rollback:
+    if (va > vmap->va_start) {
+        vm_unmap_range(&kernel_space, vmap->va_start, va - vmap->va_start, UNMAP_FLAG_FREE_PHYS);
+    }
+    free_vmap_area(vmap);
+    return NULL;
+}
+
+/**
+ * @brief 释放由 vmalloc() 申请的虚拟内存及其底层物理页帧
+ */
+void vfree(void *ptr) {
+    if (ptr == NULL) return;
+    vmap_area_t *vmap = find_vmap_area((uint64)ptr);
+    if (vmap == NULL) return;
+
+    /* 排除尾部的 4 KB 未映射 Guard Hole */
+    uint64 mapped_size = (vmap->va_end - vmap->va_start) - PAGE_4K_SIZE;
+    vm_unmap_range(&kernel_space, vmap->va_start, mapped_size, UNMAP_FLAG_FREE_PHYS);
+    free_vmap_area(vmap);
+}
+
+/**
+ * @brief 根据目标物理区间长度与对齐情况探测最佳大页映射粒度（1G / 2M / 4K）
  */
 static inline uint64 get_optimal_vmap_align(uint64 pa, uint64 size) {
     uint64 pa_end = pa + size;
 
-    // 判断物理区间内是否包含至少一个完整的 1GB 块？
-    if (pa_end > PAGE_1G_ALIGN(pa) && (pa_end - PAGE_1G_ALIGN(pa)) >= PAGE_1G_SIZE) return PAGE_1G_SIZE;
-
-    // 判断物理区间内是否包含至少一个完整的 2MB 块？
-    if (pa_end > PAGE_2M_ALIGN(pa) && (pa_end - PAGE_2M_ALIGN(pa)) >= PAGE_2M_SIZE) return PAGE_2M_SIZE;
-
-    return PAGE_4K_SIZE; // 兜底使用小页
+    if (pa_end > PAGE_1G_ALIGN(pa) && (pa_end - PAGE_1G_ALIGN(pa)) >= PAGE_1G_SIZE) {
+        return PAGE_1G_SIZE;
+    }
+    if (pa_end > PAGE_2M_ALIGN(pa) && (pa_end - PAGE_2M_ALIGN(pa)) >= PAGE_2M_SIZE) {
+        return PAGE_2M_SIZE;
+    }
+    return PAGE_4K_SIZE;
 }
 
 /**
- * @brief 外设寄存器映射引擎底层核心 (支持大页同余着色)
+ * @brief 外设寄存器映射引擎底层核心（支持页内非对齐偏移与 2M/1G 大页同余着色）
  */
 void *_ioremap(uint64 start_pa, uint64 size, uint64 flags) {
-    if (size == 0) return NULL;
+    if (size == 0ULL) return NULL;
 
-    // 1. 精准提取页内碎步偏移，确保页表层对齐
-    uint64 offset = start_pa & PAGE_4K_OFFSET_MASK;
-    uint64 aligned_pa = PAGE_4K_ALIGN_DOWN(start_pa);
+    uint64 offset       = start_pa & PAGE_4K_OFFSET_MASK;
+    uint64 aligned_pa   = PAGE_4K_ALIGN_DOWN(start_pa);
     uint64 aligned_size = PAGE_4K_ALIGN(size + offset);
 
-    // 2. 雷达探测：判定最佳映射大页尺寸与所需偏移量
     uint64 optimal_align = get_optimal_vmap_align(aligned_pa, aligned_size);
-    uint64 align_offset = aligned_pa & (optimal_align - 1);
+    uint64 align_offset  = aligned_pa & (optimal_align - 1ULL);
 
-    // 3. 在 MMIO 专属管辖区，寻找同余共振的虚拟区间
-    vmap_area_t *vmap = alloc_vmap_area(vm_layout.io_map_start, vm_layout.io_map_end, aligned_size, optimal_align, align_offset, VM_IOREMAP);
-    if (!vmap) return NULL;
+    vmap_area_t *vmap = alloc_vmap_area(vm_layout.io_map_start, vm_layout.io_map_end,
+                                        aligned_size, optimal_align, align_offset, VM_IOREMAP);
+    if (vmap == NULL) return NULL;
 
-    // 4. 将指令下达给 VMM 引擎
-    // 由于此前的同余铺垫，VMM 下钻时会自动触发贪心升阶，把网卡/显卡等大块寄存器映射为 2M/1G 巨页！
-    int32 err = vm_map_range(&kernel_space, vmap->va_start, aligned_pa, aligned_size, flags | SW_FLAG_MAX_1G);
-    if (err != 0) {
-        free_vmap_area(vmap); // 映射失败，回滚 VMA
+    vm_status_e err = vm_map_range(&kernel_space, vmap->va_start, aligned_pa,
+                                   aligned_size, flags | SW_FLAG_MAX_1G);
+    if (err != VM_SUCCESS) {
+        free_vmap_area(vmap);
         return NULL;
     }
 
-    // 返回带上碎步偏移的精确虚拟指针
     return (void *)(vmap->va_start + offset);
 }
 
 /**
- * @brief 将物理外设寄存器映射入虚拟空间 (Uncacheable, 最保守/最安全)
+ * @brief 映射外设寄存器（Weak Uncacheable）
  */
 void *ioremap(uint64 start_pa, uint64 size) {
     return _ioremap(start_pa, size, PAGE_KERNEL_MMIO_WUC);
 }
 
 /**
- * @brief 将物理外设寄存器映射入虚拟空间 (Write-Combining, 用于显存 Framebuffer 提速)
+ * @brief 映射外设显存等大吞吐区域（Write-Combining）
  */
 void *ioremap_wc(uint64 start_pa, uint64 size) {
     return _ioremap(start_pa, size, PAGE_KERNEL_MMIO_WC);
 }
 
 /**
- * @brief 解除外设虚拟映射
+ * @brief 解除外设或系统保留 RAM 的虚拟映射（不释放底层物理帧）
  */
 int32 ioreunmap(void *ptr) {
-    if (!ptr) return -1;
+    if (ptr == NULL) return -1;
 
-    // 抹除尾随偏移，复原 VMA 基址
     uint64 aligned_va = (uint64)ptr & PAGE_4K_MASK;
     vmap_area_t *vmap = find_vmap_area(aligned_va);
-    if (!vmap) return -1;
+    if (vmap == NULL) return -1;
 
-    // 扣除分配时额外附加的 Guard Hole 长度
     uint64 mapped_size = (vmap->va_end - vmap->va_start) - PAGE_4K_SIZE;
-
-    // 卸载页表项 (因外设内存不属于 RAM，无需且严禁释放物理帧，使用 UNMAP_FLAG_NONE)
     vm_unmap_range(&kernel_space, aligned_va, mapped_size, UNMAP_FLAG_NONE);
     free_vmap_area(vmap);
     return 0;
 }
 
 /**
- * @brief 将连续的系统保留 RAM (如 ACPI 表) 映射到内核虚址
+ * @brief 将连续的系统保留 RAM（如 ACPI 表、固件数据区）以 Write-Back 方式映射到内核虚址
+ *
+ * 自动处理非 4 KB 对齐的起始物理地址并在返回指针中补回页内偏移，映射失败自动回滚。
  */
 void *memremap(uint64 start_pa, uint64 size) {
-    uint64 aligned_size = PAGE_4K_ALIGN(size);
-    vmap_area_t *vmap = alloc_vmap_area(vm_layout.vmalloc_start, vm_layout.vmalloc_end, aligned_size, PAGE_4K_SIZE, 0, VM_IOREMAP);
-    if (!vmap) return NULL;
+    if (size == 0ULL) return NULL;
 
-    // 赋予数据段常用的读写与 Write-Back 缓存属性
-    vm_map_range(&kernel_space, vmap->va_start, start_pa, aligned_size, PAGE_KERNEL_DATA_RW);
-    return (void*)vmap->va_start;
+    uint64 offset       = start_pa & PAGE_4K_OFFSET_MASK;
+    uint64 aligned_pa   = PAGE_4K_ALIGN_DOWN(start_pa);
+    uint64 aligned_size = PAGE_4K_ALIGN(size + offset);
+
+    vmap_area_t *vmap = alloc_vmap_area(vm_layout.vmalloc_start, vm_layout.vmalloc_end,
+                                        aligned_size, PAGE_4K_SIZE, 0ULL, VM_IOREMAP);
+    if (vmap == NULL) return NULL;
+
+    if (vm_map_range(&kernel_space, vmap->va_start, aligned_pa,
+                     aligned_size, PAGE_KERNEL_DATA_RW) != VM_SUCCESS) {
+        free_vmap_area(vmap);
+        return NULL;
+    }
+
+    return (void *)(vmap->va_start + offset);
 }
 
 /**
- * @brief 释放 memremap 创建的映射 (逻辑等同于外设释放)
+ * @brief 释放 memremap() 创建的虚拟映射（不释放固件/保留物理内存）
  */
 int32 unmemremap(void *ptr) {
     return ioreunmap(ptr);
 }
 
 /**
- * @brief 为内核外挂模块 (KO) 提供可执行指令空间
+ * @brief 为内核动态模块 (KO) 映射最高 1.5 GB 专属虚拟空间（带判空与映射失败回滚）
  */
 void *module_remap(uint64 start_pa, uint64 size) {
+    if (size == 0ULL || (start_pa & PAGE_4K_OFFSET_MASK) != 0ULL) return NULL;
     uint64 aligned_size = PAGE_4K_ALIGN(size);
-    // 严格限制在最高位 1.5GB 的 Module 专区
-    vmap_area_t *vmap = alloc_vmap_area(vm_layout.module_start, vm_layout.module_end, aligned_size, PAGE_4K_SIZE, 0, VM_MODULES);
-    vm_map_range(&kernel_space, vmap->va_start, start_pa, aligned_size, PAGE_KERNEL_DATA_RW);
-    return (void*)vmap->va_start;
+
+    vmap_area_t *vmap = alloc_vmap_area(vm_layout.module_start, vm_layout.module_end,
+                                        aligned_size, PAGE_4K_SIZE, 0ULL, VM_MODULES);
+    if (vmap == NULL) return NULL;
+
+    if (vm_map_range(&kernel_space, vmap->va_start, start_pa,
+                     aligned_size, PAGE_KERNEL_DATA_RW) != VM_SUCCESS) {
+        free_vmap_area(vmap);
+        return NULL;
+    }
+
+    return (void *)vmap->va_start;
 }
 
 /**
- * @brief 摧毁并回收模块虚址空间 (连同物理指令帧一并拔除)
+ * @brief 解除模块映射并回收模块代码/数据所占用的物理页帧
  */
 int32 unmodule_remap(void *ptr) {
-    if (!ptr) return -1;
+    if (ptr == NULL) return -1;
     vmap_area_t *vmap = find_vmap_area((uint64)ptr);
-    if (!vmap) return -1;
+    if (vmap == NULL) return -1;
 
     uint64 mapped_size = (vmap->va_end - vmap->va_start) - PAGE_4K_SIZE;
-
-    // 模块代码页存放在系统常规内存中，所以必须连带物理帧一起摧毁
     vm_unmap_range(&kernel_space, vmap->va_start, mapped_size, UNMAP_FLAG_FREE_PHYS);
     free_vmap_area(vmap);
     return 0;
 }
 
 /**
- * @brief 后门热修饰 API：动态改变已分配区间的硬件属性 (如将代码页设为 NX 只读)
+ * @brief 动态修饰已映射区间的硬件权限属性（如将模块代码页改为只读可执行 RX）
  */
 int32 _set_memory_flags(uint64 vaddr, uint64 size, uint64 flags) {
-    if (vaddr == 0 || size == 0) return -1;
+    if (vaddr == 0ULL || size == 0ULL) return -1;
 
-    // 强制修补可能产生毛刺的入参，确保 VMM 引擎不报错
     uint64 aligned_vaddr = vaddr & PAGE_4K_MASK;
-    uint64 aligned_size = PAGE_4K_ALIGN(size + (vaddr - aligned_vaddr));
+    uint64 aligned_size  = PAGE_4K_ALIGN(size + (vaddr - aligned_vaddr));
 
-    vm_protect_range(&kernel_space, aligned_vaddr, aligned_size, flags);
-    return 0;
+    return (vm_protect_range(&kernel_space, aligned_vaddr, aligned_size, flags) == VM_SUCCESS)
+               ? 0
+               : -1;
 }
-
-
-
-
