@@ -44,8 +44,8 @@ static inline uint64 pmm_alloc(uint32 order) {
 }
 
 /* 申请并清零指定 NUMA 节点的 2^order 张物理页（通过高半区直接映射清零） */
-static inline uint64 pmm_zalloc_node(uint32 order, uint8 target_nid) {
-    uint64 paddr = pmm_alloc_node(order, target_nid);
+static inline uint64 pmm_zalloc_node(uint32 order, uint32 nid) {
+    uint64 paddr = pmm_alloc_node(order, nid);
     if (paddr != 0ULL) {
         asm_mem_set(pa_to_va(paddr), 0, PAGE_4K_SIZE << order);
     }
