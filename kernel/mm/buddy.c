@@ -54,10 +54,10 @@ static inline uint32 buddy_local_nid(void) {
  *
  * @param zone      目标 NUMA Zone
  * @param order     请求阶数（0 .. MAX_ORDER）
- * @param alloc_nid 目标逻辑 NUMA 节点 ID
+ * @param nid 目标逻辑 NUMA 节点 ID
  * @return page_t*  成功返回首页描述符，本 Zone 无可用块返回 NULL
  */
-static page_t *__buddy_alloc_locked(numa_zone_t *zone, uint32 order, uint32 alloc_nid) {
+static page_t *__buddy_alloc_locked(numa_zone_t *zone, uint32 order, uint32 nid) {
     page_t *page = NULL;
     uint32 current_order = order;
 
@@ -80,7 +80,7 @@ static page_t *__buddy_alloc_locked(numa_zone_t *zone, uint32 order, uint32 allo
         current_order--;
 
         page_t *buddy_half = page + (1ULL << current_order);
-        page_reset_flags_keep_nid(buddy_half, alloc_nid);
+        page_reset_flags_keep_nid(buddy_half, nid);
         buddy_half->flags        |= (1U << PG_BUDDY);
         buddy_half->order         = current_order;
         buddy_half->refcount      = 0U;
@@ -275,22 +275,22 @@ void pcp_drain_local(void) {
  *   2. 慢路径：高阶块、显式跨节点或本地节点枯竭 -> 按预计算 SLIT 降级路由表逐节点加锁分配。
  *
  * @param order      分配阶数（0 .. MAX_ORDER）
- * @param target_nid 目标逻辑 NUMA 节点 ID（传 NUMA_NO_NODE 走本核本地节点）
+ * @param nid 目标逻辑 NUMA 节点 ID（传 NUMA_NO_NODE 走本核本地节点）
  * @return page_t*   成功返回首页描述符（refcount 已原子置 1），OOM 返回 NULL
  */
-page_t *buddy_alloc_pages_node(uint32 order, uint32 target_nid) {
+page_t *buddy_alloc_pages_node(uint32 order, uint32 nid) {
     if (order > MAX_ORDER || buddy_system.zones == NULL) return NULL;
 
     /* 1. 归一化本地节点与目标节点 ID */
     uint32 local_nid = buddy_local_nid();
-    if (target_nid == NUMA_NO_NODE) {
-        target_nid = local_nid;
-    } else if (target_nid >= buddy_system.nr_nodes) {
-        target_nid = 0U;
+    if (nid == NUMA_NO_NODE) {
+        nid = local_nid;
+    } else if (nid >= buddy_system.nr_nodes) {
+        nid = 0U;
     }
 
     /* --- 快路径：Order 0 且命中本核本地节点 -> 无锁直取 PCP --- */
-    if (order == 0U && target_nid == local_nid) {
+    if (order == 0U && nid == local_nid) {
         uint64 irq_flags;
         local_irq_save(&irq_flags);
 
@@ -321,9 +321,9 @@ page_t *buddy_alloc_pages_node(uint32 order, uint32 target_nid) {
     }
 
     /* --- 慢路径：按目标节点预计算的 SLIT 降级路由表逐级加锁分配 --- */
-    numa_zone_t *target_zone = &buddy_system.zones[target_nid];
+    numa_zone_t *target_zone = &buddy_system.zones[nid];
     page_t      *page        = NULL;
-    uint32       alloc_nid   = target_nid;
+    uint32       alloc_nid   = nid;
 
     for (uint32 idx = 0U; idx < target_zone->fallback_count; idx++) {
         alloc_nid = target_zone->fallback_nids[idx];

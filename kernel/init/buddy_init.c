@@ -91,7 +91,7 @@ static uint32 build_vmemmap_plan(void) {
 /**
  * @brief 阶段二：按 1 GB -> 2 MB -> 4 KB 贪心策略向目标节点申请物理页并映射 vmemmap
  */
-static void mount_vmemmap_clean(uint64 va_start, uint64 va_end, uint32 target_nid) {
+static void mount_vmemmap_clean(uint64 va_start, uint64 va_end, uint32 nid) {
     uint64 va_curr = va_start;
 
     while (va_curr < va_end) {
@@ -102,7 +102,7 @@ static void mount_vmemmap_clean(uint64 va_start, uint64 va_end, uint32 target_ni
 
         /* 1 档：1 GB 巨页 */
         if ((va_curr & PAGE_1G_OFFSET_MASK) == 0ULL && remaining >= PAGE_1G_SIZE) {
-            vmemmap_pa = memblock_alloc_node(PAGE_1G_SIZE, PAGE_1G_SIZE, target_nid);
+            vmemmap_pa = memblock_alloc_node(PAGE_1G_SIZE, PAGE_1G_SIZE, nid);
             if (vmemmap_pa != 0ULL) {
                 step_size  = PAGE_1G_SIZE;
                 map_flags |= SW_FLAG_MAX_1G;
@@ -112,7 +112,7 @@ static void mount_vmemmap_clean(uint64 va_start, uint64 va_end, uint32 target_ni
 
         /* 2 档：2 MB 大页 */
         if ((va_curr & PAGE_2M_OFFSET_MASK) == 0ULL && remaining >= PAGE_2M_SIZE) {
-            vmemmap_pa = memblock_alloc_node(PAGE_2M_SIZE, PAGE_2M_SIZE, target_nid);
+            vmemmap_pa = memblock_alloc_node(PAGE_2M_SIZE, PAGE_2M_SIZE, nid);
             if (vmemmap_pa != 0ULL) {
                 step_size  = PAGE_2M_SIZE;
                 map_flags |= SW_FLAG_MAX_2M;
@@ -122,9 +122,9 @@ static void mount_vmemmap_clean(uint64 va_start, uint64 va_end, uint32 target_ni
 
         /* 3 档：4 KB 兜底 */
         step_size  = PAGE_4K_SIZE;
-        vmemmap_pa = memblock_alloc_node(PAGE_4K_SIZE, PAGE_4K_SIZE, target_nid);
+        vmemmap_pa = memblock_alloc_node(PAGE_4K_SIZE, PAGE_4K_SIZE, nid);
         if (vmemmap_pa == 0ULL) {
-            PR_ERROR("[BUDDY] OOM allocating vmemmap (4KB) for Node %u!\n", target_nid);
+            PR_ERROR("[BUDDY] OOM allocating vmemmap (4KB) for Node %u!\n", nid);
             while (1) asm_hlt();
         }
 

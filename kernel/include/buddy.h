@@ -173,7 +173,7 @@ void buddy_pcp_init_cpu(void);
 void pcp_drain_local(void);
 
 /** 在指定 NUMA 节点分配 2^order 个连续 4 KB 页（传 NUMA_NO_NODE 走本地节点） */
-page_t *buddy_alloc_pages_node(uint32 order, uint32 target_nid);
+page_t *buddy_alloc_pages_node(uint32 order, uint32 nid);
 
 /** 在本地 NUMA 节点分配 2^order 个连续 4 KB 页 */
 static inline page_t *buddy_alloc_pages(uint32 order) {

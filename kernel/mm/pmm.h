@@ -29,7 +29,7 @@ void pmm_mark_buddy_ready(void);
  *   target_nid : 目标逻辑 NUMA 节点号（不指定时传 NUMA_NO_NODE）
  * 返回：物理页起始裸地址（4 KB 对齐），OOM 或参数非法返回 0ULL。
  */
-uint64 pmm_alloc_node(uint32 order, uint8 target_nid);
+uint64 pmm_alloc_node(uint32 order, uint8 nid);
 
 /*
  * 归还由 pmm_alloc_pages* 申请的物理页块：
