@@ -121,15 +121,9 @@ void kernel_init(void) {
     percpu_static_init();                                       //percpu静态区初始化
     buddy_system_init();                                        //初始化伙伴系统
     slub_init();                                                //初始化slub内存分配器
-
-    uint64 *ptr8 = kmalloc(8);
-    *ptr8 = 0xDEADBEEF;
-    kfree(ptr8);
-
-    uint64 *ptr1 = kmalloc(2049);
-    kfree(ptr1);
-
     vmalloc_init();                                             //初始化vmalloc
+
+
     per_cpu_init();                                             //加载cpu资源
     apic_table_init();                                          //apic表初始化
     video_mem_map();                                            //映射显存到虚拟地址空间
