@@ -68,6 +68,9 @@ typedef struct kmem_cache_t {
  * 3. 对外核心 API 声明（本地热路径直达，跨节点独立入口）
  * ========================================================================= */
 
+/* slub初始化 */
+void slub_init();
+
 /** 创建自定义 SLUB 对象缓存池（object_size 须在 1 .. 2048 B 之间，失败返回 NULL） */
 kmem_cache_t *kmem_cache_create(const char *cache_name, uint32 object_size);
 
