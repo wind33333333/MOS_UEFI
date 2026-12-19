@@ -22,6 +22,11 @@
 /** 各 NUMA 节点 partial_list 保留的最小空页滞回阈值（防止高频向 Buddy 分配/释放抖动） */
 #define SLUB_MIN_PARTIAL        2U
 
+/** NUMA 默认节点哨兵值：表示不指定特定节点，优先在当前 CPU 所属本地节点分配 */
+#ifndef NUMA_NO_NODE
+#define NUMA_NO_NODE            0xFFU
+#endif
+
 /**
  * Slab 冻结态标志位（存储在 page_t.flags）：
  *   置 1 表示该 4 KB Slab 页当前正被某个 CPU 的 kmem_cache_cpu_t 独占；
@@ -77,7 +82,6 @@ typedef struct kmem_cache_t {
 /* =========================================================================
  * 3. 对外核心 API 声明
  * ========================================================================= */
-void slub_init(void);
 
 /** 创建自定义 SLUB 对象缓存池（object_size 须在 1 .. 2048 B 之间，失败返回 NULL） */
 kmem_cache_t *kmem_cache_create(const char *cache_name, uint32 object_size);
@@ -85,7 +89,7 @@ kmem_cache_t *kmem_cache_create(const char *cache_name, uint32 object_size);
 /** 销毁由 kmem_cache_create 创建的动态缓存池（调用方须确保所有对象已释放） */
 int32         kmem_cache_destroy(kmem_cache_t *cache);
 
-/** 从指定缓存池分配一个对象（本地 NUMA 节点，本核无锁快路径，OOM 返回 NULL） */
+/** 从指定缓存池在本地 NUMA 节点分配一个对象（独立纯本地热路径，零多余分支） */
 void         *kmem_cache_alloc(kmem_cache_t *cache);
 
 /** 从指定缓存池在目标 NUMA 节点 nid 上分配一个对象（支持跨节点代分配，OOM 返回 NULL） */
@@ -94,29 +98,30 @@ void         *kmem_cache_alloc_node(kmem_cache_t *cache, uint8 nid);
 /** 将对象归还至指定缓存池（本核无锁快路径 / 跨核按 page->nid 精准归还） */
 int32         kmem_cache_free(kmem_cache_t *cache, void *object);
 
-/** 通用内核动态分配（本地 NUMA 节点）：<= 2 KB 走 SLUB，> 2 KB 直通本地 Buddy */
-void         *kmalloc(uint64 size);
-
-/** 通用内核跨节点动态分配：在指定 NUMA 节点 nid 上分配（<= 2 KB 走 SLUB，> 2 KB 直通 Buddy） */
+/** 通用内核动态分配（传 NUMA_NO_NODE 默认本地节点；<= 2 KB 走 SLUB，> 2 KB 直通 Buddy） */
 void         *kmalloc_node(uint64 size, uint8 nid);
 
 /** 通用内核内存释放：自动识别 PG_SLUB 分流至 SLUB 或 Buddy */
 int32         kfree(void *va);
 
-/** 通用内核清零分配（本地 NUMA 节点） */
-static inline void *kzalloc(uint64 size) {
-    if (size == 0ULL) return NULL;
-    void *ptr = kmalloc(size);
-    if (ptr != NULL) asm_mem_set(ptr, 0, size);
-    return ptr;
+/* --- 通用薄内联封装（消除 kmalloc / kzalloc 重复分流代码） --- */
+
+/** 通用内核本地节点动态分配 */
+static inline void *kmalloc(uint64 size) {
+    return kmalloc_node(size, NUMA_NO_NODE);
 }
 
-/** 通用内核跨节点清零分配（指定 NUMA 节点 nid） */
+/** 通用内核指定 NUMA 节点清零分配 */
 static inline void *kzalloc_node(uint64 size, uint8 nid) {
     if (size == 0ULL) return NULL;
     void *ptr = kmalloc_node(size, nid);
     if (ptr != NULL) asm_mem_set(ptr, 0, size);
     return ptr;
+}
+
+/** 通用内核本地节点清零分配 */
+static inline void *kzalloc(uint64 size) {
+    return kzalloc_node(size, NUMA_NO_NODE);
 }
 
 /** 分配 64 字节缓存行对齐并清零的 DMA 内存（2 次幂档位天然保证 >= 64 B 对齐） */

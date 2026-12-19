@@ -135,11 +135,11 @@ static page_t *new_slub(kmem_cache_t *cache, uint8 nid) {
 }
 
 /* =========================================================================
- * 2. 核心分配与释放（无锁快路径 + 跨节点慢路径 + PG_SLUB_FROZEN 状态机）
+ * 2. 核心分配与释放（本地纯热路径 + 独立跨节点路径 + PG_SLUB_FROZEN 状态机）
  * ========================================================================= */
 
 /**
- * @brief 从指定 SLUB 缓存池在本地 NUMA 节点分配一个对象
+ * @brief 从指定 SLUB 缓存池在本地 NUMA 节点分配一个对象（独立纯本地路径，零 nid 分支）
  *
  * 四级分配路径：
  *   1. L1 本核无锁快路径：关中断后直接弹出 c->freelist，零自旋锁、零跨核写；
@@ -240,25 +240,30 @@ void *kmem_cache_alloc(kmem_cache_t *cache) {
  * @brief 从指定 SLUB 缓存池在目标 NUMA 节点 nid 上分配一个对象（支持跨节点代分配）
  *
  * 设计要点：
- *   1. 若 nid 越界或等于当前 CPU 所属本地节点，直接走 kmem_cache_alloc() 享受 L1 无锁快路径；
- *   2. 跨节点分配时绝不干扰当前 CPU 的独占页 c->page，也绝不给远程页打 PG_SLUB_FROZEN；
- *   3. 直接在目标节点 list_lock 保护下从 partial_list 弹出单个对象（空则向目标节点 Buddy 要新页，
- *      取出 1 个对象后将剩余对象挂入目标节点 partial_list），与 kmem_cache_free() 状态机 100% 兼容。
+ *   1. 若 nid 为 NUMA_NO_NODE、越界或等于本核本地节点，直接转发至 kmem_cache_alloc() 走无锁快路径；
+ *   2. 真正跨节点分配时绝不干扰本核独占页 c->page，也不给远端页打 PG_SLUB_FROZEN；
+ *   3. 直接在目标节点 list_lock 保护下从 partial_list 零售单个对象（空则向目标节点 Buddy 申请新页，
+ *      弹出 1 个对象后将剩余对象挂入目标节点 partial_list），与 kmem_cache_free() 状态机完全兼容。
  *
  * @param cache 目标缓存池指针
- * @param nid   目标 NUMA 节点 ID（越界时自动回退至本地节点）
- * @return void* 成功返回位于目标 NUMA 节点上的对象线性地址，OOM 返回 NULL
+ * @param nid   目标 NUMA 节点 ID（传 NUMA_NO_NODE 或越界值时回退本地节点）
+ * @return void* 成功返回目标节点上的对象线性地址，OOM 返回 NULL
  */
 void *kmem_cache_alloc_node(kmem_cache_t *cache, uint8 nid) {
     if (cache == NULL) return NULL;
 
-    /* 1. 命中本地节点或 nid 非法时，直接转发至无锁快路径 */
-    uint8 local_nid = this_cpu_read(&percpu_cpu_desc.nid);
-    if (nid >= CONFIG_NUMA_NODES || nid == local_nid) {
+    /* 1. 未指定节点或越界：零访存直接走本地快路径 */
+    if (__builtin_expect(nid == NUMA_NO_NODE || nid >= CONFIG_NUMA_NODES, 1)) {
         return kmem_cache_alloc(cache);
     }
 
-    /* 2. 跨节点慢路径：持目标节点锁从 partial_list 队头页弹出 1 个对象 */
+    /* 2. 显式指定的节点恰好是本地节点：同样走本地无锁快路径 */
+    if (nid == this_cpu_read(&percpu_cpu_desc.nid)) {
+        return kmem_cache_alloc(cache);
+    }
+
+    /* 3. 跨节点零售路径：持目标节点锁从 partial_list 队头页弹出 1 个对象 */
+
     kmem_cache_node_t *n = &cache->node[nid];
     uint64 irq_flags;
     void  *object = NULL;
@@ -280,15 +285,15 @@ void *kmem_cache_alloc_node(kmem_cache_t *cache, uint8 nid) {
     }
     spin_unlock_irqrestore(&n->list_lock, irq_flags);
 
-    /* 3. 目标节点无可用半满页：解锁后向目标节点 Buddy 申请全新 order=0 页 */
+    /* 4. 目标节点无可用半满页：解锁后向目标节点 Buddy 申请全新 order=0 页 */
     page_t *new_page = new_slub(cache, nid);
     if (new_page == NULL) {
         return NULL;
     }
 
     /*
-     * 弹出第 1 个对象后，因 object_per_slub >= 2，new_page 必然仍至少剩余 1 个空闲对象；
-     * 不打 PG_SLUB_FROZEN，直接作为非冻结半满页挂入目标节点 partial_list 供目标节点各核复用。
+     * 弹出第 1 个对象后，因 object_per_slub >= 2，new_page 必然至少剩余 1 个空闲对象；
+     * 不打 PG_SLUB_FROZEN，直接作为非冻结半满页挂入目标节点 partial_list 供目标节点复用。
      */
     object                = new_page->free_list;
     new_page->free_list   = (void *)(*(uint64 *)object);
@@ -381,68 +386,36 @@ int32 kmem_cache_free(kmem_cache_t *cache, void *object) {
 }
 
 /* =========================================================================
- * 3. 通用 kmalloc / kmalloc_node / kfree 与动态缓存池管理接口
+ * 3. 通用 kmalloc_node / kfree 与动态缓存池管理接口
  * ========================================================================= */
 
 /**
- * @brief 通用内核内存分配接口（本地 NUMA 节点，零额外节点判断分支）
+ * @brief 通用内核内存分配统一入口（kmalloc 通过传入 NUMA_NO_NODE 零开销复用）
  *
  * 分流策略：
- *   - 1 .. 2048 B ：O(1) 映射到 kmalloc_cache[0..8]（纯 order=0 SLUB 无锁快路径）；
- *   - 2049 B .. 4 MB：直通本地 NUMA Buddy（2049..4096 B 命中 order=0 PCP 无锁缓存）。
+ *   - 1 .. 2048 B ：原样透传 nid 至 kmem_cache_alloc_node()（不提前读 %gs）；
+ *   - 2049 B .. 4 MB：解析目标 nid（NUMA_NO_NODE/越界回退本地节点），直通 Buddy 分配。
  *
  * @param size 请求字节数
+ * @param nid  目标 NUMA 节点 ID（传 NUMA_NO_NODE 默认使用本地节点）
  * @return void* 成功返回内核线性地址，失败返回 NULL
- */
-void *kmalloc(uint64 size) {
-    if (size == 0ULL || size > KMALLOC_MAX_SIZE) {
-        return NULL;
-    }
-
-    /* 路径 A：<= 2 KB 走 SLUB 9 档通用池 */
-    if (size <= SLUB_MAX_OBJECT_SIZE) {
-        uint32 aligned = object_size_align((uint32)size);
-        uint32 index   = (uint32)asm_tzcnt((uint64)aligned) - 3U; /* 8->0, 16->1, ..., 2048->8 */
-        return kmem_cache_alloc(&kmalloc_cache[index]);
-    }
-
-    /* 路径 B：> 2 KB 直通本地 NUMA Buddy */
-    uint64 pages = (size + PAGE_4K_SIZE - 1ULL) >> 12;
-    uint32 order = (pages <= 1ULL) ? 0U : (64U - (uint32)asm_lzcnt(pages - 1ULL));
-    uint8  nid   = this_cpu_read(&percpu_cpu_desc.nid);
-
-    page_t *page = buddy_alloc_pages_node(order, nid);
-    return (page != NULL) ? page_to_va(page) : NULL;
-}
-
-/**
- * @brief 通用内核跨节点内存分配接口（在指定 NUMA 节点 nid 上分配）
- *
- * 分流策略与 kmalloc 一致：
- *   - 1 .. 2048 B ：走 kmem_cache_alloc_node(&kmalloc_cache[index], nid)；
- *   - 2049 B .. 4 MB：直通 buddy_alloc_pages_node(order, nid)。
- *
- * @param size 请求字节数
- * @param nid  目标 NUMA 节点 ID（越界时自动回退至本地节点）
- * @return void* 成功返回目标节点上的内核线性地址，失败返回 NULL
  */
 void *kmalloc_node(uint64 size, uint8 nid) {
     if (size == 0ULL || size > KMALLOC_MAX_SIZE) {
         return NULL;
     }
 
-    if (nid >= CONFIG_NUMA_NODES) {
-        nid = this_cpu_read(&percpu_cpu_desc.nid);
-    }
-
-    /* 路径 A：<= 2 KB 走 SLUB 跨节点分配 */
+    /* 路径 A：<= 2 KB 走 SLUB 9 档通用池（透传 nid，热路径免读本地 nid） */
     if (size <= SLUB_MAX_OBJECT_SIZE) {
         uint32 aligned = object_size_align((uint32)size);
-        uint32 index   = (uint32)asm_tzcnt((uint64)aligned) - 3U;
+        uint32 index   = (uint32)asm_tzcnt((uint64)aligned) - 3U; /* 8->0, 16->1, ..., 2048->8 */
         return kmem_cache_alloc_node(&kmalloc_cache[index], nid);
     }
 
-    /* 路径 B：> 2 KB 直通目标 NUMA 节点 Buddy */
+    /* 路径 B：> 2 KB 直通目标 NUMA 节点 Buddy（2049..4096 B 命中 order=0 PCP 无锁缓存） */
+    if (nid >= CONFIG_NUMA_NODES) {
+        nid = this_cpu_read(&percpu_cpu_desc.nid);
+    }
     uint64 pages = (size + PAGE_4K_SIZE - 1ULL) >> 12;
     uint32 order = (pages <= 1ULL) ? 0U : (64U - (uint32)asm_lzcnt(pages - 1ULL));
 
