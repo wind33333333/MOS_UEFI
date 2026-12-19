@@ -65,7 +65,7 @@ typedef struct cpu_desc_t {
     uint32               logical_id;     /* +0x20: 内核逻辑编号（0 永远为 BSP） */
     uint32               apic_id;        /* +0x24: 硬件 APIC / x2APIC ID（发送 IPI 高频使用） */
     uint32               acpi_proc_id;   /* +0x28: ACPI 处理器 UID */
-    uint8                nid;            /* +0x2C: 所属本地 NUMA Node ID */
+    uint32               nid;            /* +0x2C: 所属本地 NUMA Node ID */
     uint8                lint_nmi;       /* +0x2D: NMI 绑定的 LINT 引脚号 */
 } cpu_desc_t;
 

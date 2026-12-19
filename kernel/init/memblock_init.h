@@ -13,7 +13,7 @@
 typedef struct {
     uint64 base;  // 物理基址
     uint64 size;  // 区间大小
-    uint8  nid;   // 逻辑 NUMA Node ID (默认初始化为 NUMA_NO_NODE)
+    uint32 nid;   // 逻辑 NUMA Node ID (默认初始化为 NUMA_NO_NODE)
     EFI_MEMORY_TYPE type;  // 🌟 物理内存的类型标签 (映射为 EFI_MEMORY_TYPE)
 } memblock_region_t;
 
@@ -33,7 +33,7 @@ extern memblock_t memblock;
 
 void parse_numa_node(void);
 void memblock_init(void);
-uint64 memblock_alloc_node(uint64 size, uint64 align, uint8 target_nid);
+uint64 memblock_alloc_node(uint64 size, uint64 align, uint32 nid);
 // 通用兼容接口：谁不关心位置，就传 NUMA_NO_NODE
 static inline uint64 memblock_alloc(uint64 size, uint64 align) {
     return memblock_alloc_node(size, align, NUMA_NO_NODE);

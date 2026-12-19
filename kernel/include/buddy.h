@@ -4,150 +4,187 @@
 #include "list.h"
 #include "../x64/numa_node.h"
 
-// 伙伴系统支持的最大阶数 (例如 10 阶对应 4KB * 2^10 = 4MB 的连续大块)
-#define MAX_ORDER 10
+/* =========================================================================
+ * 1. 伙伴系统核心常量与页状态标志位
+ * ========================================================================= */
 
-// -----------------------------------------------------------------------------
-// 页标志位枚举 (对应 (1ULL << 标志位))
-// -----------------------------------------------------------------------------
-#define PG_LOCKED   0      /* 页面被内核强锁，禁止换出 */
-#define PG_SLUB     1      /* 页面已交由 SLUB/SLAB 分配器管理，kmalloc 专用 */
-#define PG_HEAD     2      /* 复合页面 (Compound Page) 的首节点 */
-#define PG_BUDDY    3      /* 页面当前处于闲置状态，归属伙伴系统空闲链表 */
-#define PG_PCP       4  /* 修正：不再与 PG_BUDDY 冲突 */
-#define PG_RESERVED  5  /* 固件 / 低 1 MB / MMIO 不可释放保留页 */
-#define PG_SLUB_FROZEN          6U /**Slab 冻结态标志位（存储在 page_t.flags）：置 1 表示该 4 KB Slab 页当前正被某个 CPU 的 kmem_cache_cpu_t 独占；*/
+/** 伙伴系统支持的最大阶数（order = 10 对应 4 KB * 2^10 = 4 MB 连续物理块） */
+#define MAX_ORDER               10U
 
-// NUMA Node ID 占据 flags 的最顶端 8 位 (Bit 56 ~ 63)
-#define PG_NID_SHIFT    56
-#define PG_NID_MASK     0xFFULL
+/** page_t.flags 状态标志位定义（uint32，通过 (1U << 标志位) 读写） */
+#define PG_LOCKED               0U   /* 页面被内核强锁，禁止换出 */
+#define PG_SLUB                 1U   /* 页面已交由 SLUB 分配器管理 */
+#define PG_HEAD                 2U   /* 复合页面（Compound Page）的首页 */
+#define PG_BUDDY                3U   /* 页面当前处于闲置态，挂在伙伴系统空闲链表中 */
+#define PG_PCP                  4U   /* 页面当前缓存在某核 Per-CPU 单页缓存链表中 */
+#define PG_RESERVED             5U   /* 固件 / 低 1 MB / MMIO 不可释放保留页 */
+#define PG_SLUB_FROZEN          6U   /* SLUB 冻结态：正被某核 kmem_cache_cpu_t 独占 */
 
-/** NUMA 默认节点哨兵值：传给 *_node 接口时表示不指定节点，自动回退至当前 CPU 本地节点 */
-#define NUMA_NO_NODE            0xFFU
+/** Per-CPU 单页缓存（PCP）自适应水位线参数 */
+#define PCP_BATCH_MIN           8U   /* 极小内存节点下的最小批处理页数 */
+#define PCP_BATCH_MAX           64U  /* 大内存节点下的最大批处理页数 */
+#define PCP_HIGH_FACTOR         6U   /* 高水位倍率：high = batch * 6（典型值 32 / 192） */
 
 typedef struct kmem_cache_t kmem_cache_t;
 
+/* =========================================================================
+ * 2. 核心物理页描述符（严格 64 字节对齐，适配单条 CPU Cache Line）
+ * ========================================================================= */
+
 /**
- * @brief 核心物理页描述符 (Page Descriptor)
- * @note  大小必须严格对齐到 64 字节，完美适配 CPU Cache Line，拒绝伪共享！
+ * @brief 核心物理页描述符（Page Descriptor）
+ *
+ * 内存布局精确控制在 64 字节（单条 L1 Cache Line），零内部填充空洞：
+ *   - flags 精简为 uint32（支持 32 个页标志位），与独立 uint32 nid 紧邻共占首 8 字节；
+ *   - 末尾自然腾出 8 字节连续预留槽位（_reserved），供后续扩展 mapcount 等字段而不破 64 B。
  */
 typedef struct page_t {
-    uint64       flags;                // 页状态标志位集合
-    uint32       order;                // 当前页块的阶数 (2^order 个连续 4K 页)
-    uint32       refcount;             // 引用计数 (多进程共享、COW 写时复制核心)
-    uint32       using_count;          // SLUB: 当前 slab 节点已用对象数量
-    uint32       free_count;           // SLUB: 当前 slab 节点空闲对象数量
-    void         *free_list;           // SLUB: 下一个空闲对象指针
-    kmem_cache_t *slub_cache;          // SLUB: 指向所属 kmem_cache 根节点
+    uint32        flags;         /* 0x00 (4 B): 页状态标志位集合（Bit 0..31） */
+    uint32        nid;           /* 0x04 (4 B): 所属逻辑 NUMA 节点 ID（独立字段，零位运算） */
+    uint32        order;         /* 0x08 (4 B): 当前页块阶数（2^order 个连续 4 KB 页） */
+    uint32        refcount;      /* 0x0C (4 B): 原子引用计数（多进程共享 / COW 核心） */
+    uint32        using_count;   /* 0x10 (4 B): SLUB 当前 Slab 页已用对象数 */
+    uint32        free_count;    /* 0x14 (4 B): SLUB 当前 Slab 页空闲对象数 */
+    void         *free_list;     /* 0x18 (8 B): SLUB 页内共享空闲对象单链表头 */
+    kmem_cache_t *slub_cache;    /* 0x20 (8 B): SLUB 所属缓存池控制块指针 */
     union {
-        list_head_t  list;             // 伙伴系统空闲链表挂载点
-        uint64       compound_head;    // 复合页尾部节点的父级指针 (最低位为 1 表示它是尾节点)
+        list_head_t list;        /* 0x28 (16 B): Buddy / PCP / SLUB partial 链表挂载点 */
+        uint64      compound_head; /* 0x28 (8 B): 复合页尾页父指针（Bit 0 置 1 标识尾页） */
     };
+    uint64        _reserved;     /* 0x38 (8 B): 预留扩展槽位（显式补齐至 64 字节） */
 } __attribute__((aligned(64))) page_t;
 
+_Static_assert(sizeof(page_t) == 64, "page_t must be exactly 64 bytes");
 
+/* =========================================================================
+ * 3. 动态 NUMA Zone、全局伙伴系统与 Per-CPU 单页缓存结构
+ * ========================================================================= */
+
+/** 单一阶数（order）的空闲物理页块双向链表 */
 typedef struct {
     list_head_t list;
-    uint32 count;
+    uint32      count;
 } free_area_t;
 
+/**
+ * @brief 单个 NUMA 节点的伙伴管理区（64 字节对齐，杜绝跨节点自旋锁伪共享）
+ */
 typedef struct {
-    uint32      lock;                             // 🌟 SMP + IRQ 并发保护锁
-    free_area_t free_area[MAX_ORDER + 1];         // 0 ~ MAX_ORDER 阶空闲链表
-    uint64      free_pages_count;                 // 实时空闲 4KB 页统计 (便于监控与水位线判断)
+    uint32       lock;                     /* SMP + IRQ 并发自旋锁 */
+    uint32       fallback_count;           /* 有效降级备选节点总数（<= buddy_system.nr_nodes） */
+    free_area_t  free_area[MAX_ORDER + 1]; /* 0 .. MAX_ORDER 阶空闲链表 */
+    uint64       free_pages_count;         /* 本节点实时空闲 4 KB 页总数 */
 
-    // 🌟 预计算的按物理距离排序的降级路由表 (彻底消灭热路径排序)
-    uint8       fallback_nids[CONFIG_NUMA_NODES]; // [0] 恒为本节点，后续按 SLIT 距离升序
-    uint8       fallback_count;                   // 有效备选节点总数
-} numa_zone_t;
+    /**
+     * 预计算的按 SLIT 物理距离升序排列的降级路由表（动态切片，长度 nr_nodes）：
+     *   - fallback_nids[0] 恒为本节点；
+     *   - fallback_nids[1 .. fallback_count - 1] 为按距离升序排列的其余在线节点。
+     */
+    uint32      *fallback_nids;
+} __attribute__((aligned(64))) numa_zone_t;
 
+/**
+ * @brief 全局动态 NUMA 伙伴系统控制块
+ *
+ * zones 与 fallback_pool 均在 buddy_system_init() 中按 numa_info.nr_possible_nodes
+ * 经 memblock_alloc 精确动态分配，彻底摆脱编译期固定节点上限。
+ */
 typedef struct {
-    page_t     *vmemmap;
-    uint8       active_nodes;                     // 系统实际激活的 NUMA 节点数 (至少为 1)
-    numa_zone_t zones[CONFIG_NUMA_NODES];
+    page_t      *vmemmap;       /* 全局 struct page 线性数组虚拟基址 */
+    uint32       nr_nodes;      /* 动态分配的 NUMA Zone 总数（>= 1，等于 nr_possible_nodes） */
+    numa_zone_t *zones;         /* 动态每节点 Zone 数组（长度 nr_nodes，64 B 对齐） */
+    uint32      *fallback_pool; /* 所有 Zone 共享的扁平降级路由表存储池（nr_nodes * nr_nodes） */
 } buddy_system_t;
 
-
-// 默认水位线参数 (可在 pcp_init_cpu 中按节点总内存动态微调)
-#define PCP_BATCH_MIN    8       // 极小内存节点下的最小批处理数
-#define PCP_BATCH_MAX    64      // 大内存服务器上的最大批处理数
-#define PCP_HIGH_FACTOR  6       // 高水位 = batch * 6 (典型值: batch=32, high=192)
-
-// =========================================================================
-// Per-CPU 单页缓存结构 (64B 缓存行对齐，彻底杜绝 SMP 伪共享)
-// =========================================================================
-typedef struct{
-    list_head_t list;            // 本核私有 Order 0 空闲页双向链表 (头热尾冷)
-    uint32      count;           // 当前缓存的 4KB 页数量
-    uint32      high;            // 高水位阈值：count 达到 high 时触发批量回流；0 表示本核 PCP 未启用
-    uint32      batch;           // 单次填充 / 回流的批量页数
-    uint64      alloc_hits;      // 统计：快路径命中次数 (便于性能调优观测)
-    uint64      free_hits;       // 统计：快路径回收次数
-} pageset_t;
-
+/**
+ * @brief Per-CPU 单页缓存（64 字节对齐，彻底杜绝多核伪共享）
+ */
+typedef struct {
+    list_head_t list;           /* 本核私有 Order 0 空闲页双向链表（头热尾冷） */
+    uint32      count;          /* 当前缓存的 4 KB 页数量 */
+    uint32      high;           /* 高水位阈值（count >= high 触发批量回流；0 表示未激活） */
+    uint32      batch;          /* 单次批量填充 / 回流的页数 */
+    uint64      alloc_hits;     /* 统计：无锁快路径分配命中次数 */
+    uint64      free_hits;      /* 统计：无锁快路径回收命中次数 */
+} __attribute__((aligned(64))) pageset_t;
 
 extern buddy_system_t buddy_system;
-extern pageset_t percpu_pageset;
+extern pageset_t      percpu_pageset;
+
+/* =========================================================================
+ * 4. 高频内联页属性与地址换算原语
+ * ========================================================================= */
 
 /**
- * @brief 为 page_t 安全地烙印 NUMA Node ID
- * @note  必须先清空旧数据，再写入新数据，防止直接按位或 (|) 导致脏数据叠加
+ * @brief 设置 page_t 归属的逻辑 NUMA 节点 ID
  */
-static inline void set_page_nid(page_t *page, uint8 nid) {
-    // 1. 清理：用反向掩码 ~(0xFF << 56) 将高 8 位挖空置 0，同时绝对保留低 56 位原有标志
-    page->flags &= ~(PG_NID_MASK << PG_NID_SHIFT);
-
-    // 2. 写入：将传入的 nid 转换为 64 位并左移到顶端，合并进去
-    page->flags |= ((uint64)nid << PG_NID_SHIFT);
+static inline void set_page_nid(page_t *page, uint32 nid) {
+    page->nid = nid;
 }
 
 /**
- * @brief 从 page_t 中快速提取所属的 NUMA Node ID
+ * @brief 获取 page_t 归属的逻辑 NUMA 节点 ID
  */
-static inline uint8 page_to_nid(page_t *page) {
-    // 右移 56 位，并与 0xFF 掩码做与运算，截取出干净的 Node ID
-    return (uint8)((page->flags >> PG_NID_SHIFT) & PG_NID_MASK);
+static inline uint32 page_to_nid(page_t *page) {
+    return page->nid;
 }
 
-// =========================================================================
-// 内部辅助：重置页标志位，仅安全保留物理 NUMA Node ID
-// =========================================================================
-static inline void page_reset_flags_keep_nid(page_t *page, uint8 nid) {
-    page->flags = 0;
-    set_page_nid(page, nid);
+/**
+ * @brief 清空页状态标志位并写入归属逻辑 NUMA 节点 ID
+ */
+static inline void page_reset_flags_keep_nid(page_t *page, uint32 nid) {
+    page->flags = 0U;
+    page->nid   = nid;
 }
 
-// -----------------------------------------------------------------------------
-// 高频内联寻址转换引擎
-// -----------------------------------------------------------------------------
-
-// page_t 对象地址 转换为 真实物理裸地址
+/** page_t 指针 -> 物理地址（4 KB 对齐） */
 static inline uint64 page_to_pa(page_t *page) {
-    return (uint64)(page - (page_t*)vm_layout.vmemmap_start) << 12;
+    return (uint64)(page - (page_t *)vm_layout.vmemmap_start) << 12;
 }
 
-// 真实物理裸地址 转换为 page_t 对象地址
-static inline page_t* pa_to_page(uint64 pa) {
-    return (page_t*)vm_layout.vmemmap_start + (pa >> 12);
+/** 物理地址 -> page_t 指针 */
+static inline page_t *pa_to_page(uint64 pa) {
+    return (page_t *)vm_layout.vmemmap_start + (pa >> 12);
 }
 
-
-
-// 获取复合大页的头部 page_t (如果传入的是尾部子节点，自动寻根)
+/** 获取复合大页的首页 page_t（传入尾页时自动剥离最低位标志回溯首页） */
 static inline page_t *compound_head(page_t *page) {
     uint64 head = page->compound_head;
-    if (head & 1) return (page_t*)(head - 1);
+    if ((head & 1ULL) != 0ULL) {
+        return (page_t *)(head - 1ULL);
+    }
     return page;
 }
 
+/* =========================================================================
+ * 5. 伙伴系统对外接口声明
+ * ========================================================================= */
+
+/** 启动期初始化 vmemmap、动态 NUMA Zones、路由表及接管 memblock 空闲页 */
 void buddy_system_init(void);
 
-page_t *buddy_alloc_pages_node(uint32 order, uint8 target_nid);
+/** 基于 numa_info 在线位图与 SLIT 距离矩阵重建各 Zone 降级路由表（支持热插拔后重算） */
+void buddy_build_zonelists(void);
 
+/** 按当前 CPU 所属 NUMA 节点物理内存规模自适应初始化本核 PCP 水位 */
+void buddy_pcp_init_cpu(void);
+
+/** 主动排空当前 CPU 本地 PCP 缓存（用于 CPU 下线或内存紧急回收） */
+void pcp_drain_local(void);
+
+/** 在指定 NUMA 节点分配 2^order 个连续 4 KB 页（传 NUMA_NO_NODE 走本地节点） */
+page_t *buddy_alloc_pages_node(uint32 order, uint32 target_nid);
+
+/** 在本地 NUMA 节点分配 2^order 个连续 4 KB 页 */
 static inline page_t *buddy_alloc_pages(uint32 order) {
     return buddy_alloc_pages_node(order, NUMA_NO_NODE);
 }
-void __buddy_free_locked(numa_zone_t *zone, page_t *page, uint32 order, uint8 nid);
+
+/** 持锁态伙伴融合释放原语（供内部与启动交接使用） */
+void __buddy_free_locked(numa_zone_t *zone, page_t *page, uint32 order, uint32 nid);
+
+/** 释放由 buddy_alloc_pages(_node) 分配的物理页块（含原子引用计数与 Double-Free 防护） */
 void buddy_free_pages(page_t *page);
 
-void buddy_init_free_block(page_t *page, uint32 order, uint8 nid);
+/** 启动期专用交接接口：将 memblock 移交的 2^order 块清洗后直接入库伙伴系统 */
+void buddy_init_free_block(page_t *page, uint32 order, uint32 nid);

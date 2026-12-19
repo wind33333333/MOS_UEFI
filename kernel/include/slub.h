@@ -22,9 +22,8 @@
 /** 各 NUMA 节点 partial_list 保留的最小空页滞回阈值（防止高频向 Buddy 分配/释放抖动） */
 #define SLUB_MIN_PARTIAL        2U
 
-
 /* =========================================================================
- * 2. SLUB 三级分层数据结构
+ * 2. SLUB 三级分层数据结构（全动态 NUMA 节点柔性数组 + 64 B 缓存行隔离）
  * ========================================================================= */
 
 /**
@@ -41,35 +40,39 @@ typedef struct kmem_cache_cpu_t {
 } kmem_cache_cpu_t;
 
 /**
- * @brief L2 NUMA 节点级共享后备池（由每节点独立自旋锁保护）
+ * @brief L2 NUMA 节点级共享后备池（64 字节对齐，彻底杜绝跨节点 list_lock 伪共享）
  */
 typedef struct kmem_cache_node_t {
     uint32      list_lock;    /* 保护 partial_list 及本节点非冻结页的 free_list / using_count */
     uint32      nr_partial;   /* 当前挂在 partial_list 上的半满/滞回空 Slab 页数量 */
     list_head_t partial_list; /* 本 NUMA 节点可被同节点各核领用的半满 Slab 双向链表 */
-} kmem_cache_node_t;
+} __attribute__((aligned(64))) kmem_cache_node_t;
 
 /**
- * @brief SLUB 缓存池描述符（内置 9 档 kmalloc 池与自定义缓存池统一结构）
+ * @brief SLUB 缓存池描述符（内置 9 档 kmalloc 池与自定义缓存池统一变长结构）
+ *
+ * 内存布局（基于 C99 柔性数组）：
+ *   - 头部只读元数据独占首条 64 B Cache Line（sizeof(kmem_cache_t) == 64）；
+ *   - node[0 .. nr_nodes - 1] 各独占 1 条 64 B Cache Line，按实测 numa_info.nr_possible_nodes
+ *     动态分配，彻底消除编译期固定节点浪费与跨节点锁伪共享。
  */
 typedef struct kmem_cache_t {
     const char        *name;            /* 缓存池名称（调试与日志观测用） */
-    uint32            object_size;     /* 向上对齐后的单个对象步长（8 .. 2048 B，2 的幂） */
-    uint32            object_per_slub; /* 单张 4 KB 页可切分的对象总数（2 .. 512） */
+    uint32             object_size;     /* 向上对齐后的单个对象步长（8 .. 2048 B，2 的幂） */
+    uint32             object_per_slub; /* 单张 4 KB 页可切分的对象总数（2 .. 512） */
+    kmem_cache_cpu_t  *cpu_slub;        /* L1 每核私有快路径（alloc_percpu 分配的 0 基址偏移指针） */
+    uint32             nr_nodes;        /* 动态分配的 NUMA 节点槽位数（与 nr_possible_nodes 一致） */
 
-    /* L1 每核私有快路径（统一由 alloc_percpu(kmem_cache_cpu_t) 分配的 0 基址偏移指针） */
-    kmem_cache_cpu_t  *cpu_slub;
-
-    /* L2 按 NUMA 节点隔离的共享后备池（杜绝跨节点 partial 污染与全局锁争用） */
-    kmem_cache_node_t node[CONFIG_NUMA_NODES];
+    /* L2 按 NUMA 节点隔离的动态共享后备池（C99 柔性数组，编译器自动对齐至 64 字节边界） */
+    kmem_cache_node_t  node[];
 } kmem_cache_t;
 
 /* =========================================================================
- * 3. 对外核心 API 声明（本地热路径直达，跨节点独立入口）
+ * 3. 对外核心 API 声明（本地热路径直达，跨节点统一使用 uint32 nid）
  * ========================================================================= */
 
-/* slub初始化 */
-void slub_init();
+/** SLUB 子系统启动期初始化（从 Buddy 切片构建内置 9 档通用 kmalloc 池） */
+void          slub_init(void);
 
 /** 创建自定义 SLUB 对象缓存池（object_size 须在 1 .. 2048 B 之间，失败返回 NULL） */
 kmem_cache_t *kmem_cache_create(const char *cache_name, uint32 object_size);
@@ -81,7 +84,7 @@ int32         kmem_cache_destroy(kmem_cache_t *cache);
 void         *kmem_cache_alloc(kmem_cache_t *cache);
 
 /** 从指定缓存池在目标 NUMA 节点 nid 上分配一个对象（支持跨节点代分配，OOM 返回 NULL） */
-void         *kmem_cache_alloc_node(kmem_cache_t *cache, uint8 nid);
+void         *kmem_cache_alloc_node(kmem_cache_t *cache, uint32 nid);
 
 /** 将对象归还至指定缓存池（本核无锁快路径 / 跨核按 page->nid 精准归还） */
 int32         kmem_cache_free(kmem_cache_t *cache, void *object);
@@ -90,7 +93,7 @@ int32         kmem_cache_free(kmem_cache_t *cache, void *object);
 void         *kmalloc(uint64 size);
 
 /** 通用内核跨节点动态分配：<= 2 KB 走 kmem_cache_alloc_node，> 2 KB 直通目标 Buddy */
-void         *kmalloc_node(uint64 size, uint8 nid);
+void         *kmalloc_node(uint64 size, uint32 nid);
 
 /** 通用内核内存释放：自动识别 PG_SLUB 分流至 SLUB 或 Buddy */
 int32         kfree(void *va);
@@ -104,7 +107,7 @@ static inline void *kzalloc(uint64 size) {
 }
 
 /** 通用内核指定 NUMA 节点清零分配（直达 kmalloc_node） */
-static inline void *kzalloc_node(uint64 size, uint8 nid) {
+static inline void *kzalloc_node(uint64 size, uint32 nid) {
     if (size == 0ULL) return NULL;
     void *ptr = kmalloc_node(size, nid);
     if (ptr != NULL) asm_mem_set(ptr, 0, size);

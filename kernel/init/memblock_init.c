@@ -128,14 +128,14 @@ void memblock_add(memblock_type_t *mem_type, uint64 pa_start, uint64 size, uint3
 /**
  * @brief 按 NUMA 节点要求分配内存 (从 memory 切割，带血统记录到 reserved)
  */
-uint64 memblock_alloc_node(uint64 size, uint64 align, uint8 target_nid) {
+uint64 memblock_alloc_node(uint64 size, uint64 align, uint32 nid) {
     if (!size) return EINVAL;
     uint64 align_base, align_size;
     uint32 index = 0;
     boolean found = FALSE;
 
     for (index = 0; index < memblock.memory.count; index++) {
-        if (target_nid != NUMA_NO_NODE && memblock.memory.region[index].nid != target_nid) continue;
+        if (nid != NUMA_NO_NODE && memblock.memory.region[index].nid != nid) continue;
         uint64 base = memblock.memory.region[index].base;
         align_base = align_up(base, align);
         align_size = align_base - base + size;
@@ -146,8 +146,8 @@ uint64 memblock_alloc_node(uint64 size, uint64 align, uint8 target_nid) {
         }
     }
 
-    if (!found && target_nid != NUMA_NO_NODE) {
-        PR_WARN("NUMA Node %d exhausted! Fallback to any node.\n", target_nid);
+    if (!found && nid != NUMA_NO_NODE) {
+        PR_WARN("NUMA Node %d exhausted! Fallback to any node.\n", nid);
         return memblock_alloc_node(size, align, NUMA_NO_NODE);
     }
     if (!found) return ENOMEM;
