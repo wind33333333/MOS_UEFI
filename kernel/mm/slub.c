@@ -37,6 +37,32 @@ static inline uint32 object_size_align(uint32 object_size) {
 }
 
 /**
+ * @brief 将 <= 2048 B 的请求尺寸 O(1) 映射至 kmalloc_cache[0..8] 档位下标
+ *
+ * 映射关系：8->0, 16->1, 32->2, 64->3, 128->4, 256->5, 512->6, 1024->7, 2048->8。
+ *
+ * @param size 请求字节数（1 .. 2048）
+ * @return uint32 档位下标（0 .. 8）
+ */
+static inline uint32 kmalloc_index(uint64 size) {
+    uint32 aligned = object_size_align((uint32)size);
+    return (uint32)asm_tzcnt((uint64)aligned) - 3U;
+}
+
+/**
+ * @brief 将 > 2048 B 的大块请求尺寸 O(1) 换算为 Buddy 分配阶数 order
+ *
+ * 映射关系：2049..4096 B -> order 0（命中 Buddy PCP）；4097..8192 B -> order 1；依此类推。
+ *
+ * @param size 请求字节数（2049 .. KMALLOC_MAX_SIZE）
+ * @return uint32 Buddy 页块阶数 order
+ */
+static inline uint32 kmalloc_large_order(uint64 size) {
+    uint64 pages = (size + PAGE_4K_SIZE - 1ULL) >> 12;
+    return (pages <= 1ULL) ? 0U : (64U - (uint32)asm_lzcnt(pages - 1ULL));
+}
+
+/**
  * @brief 将一整张 4 KB 页按 obj_size 步长串联成嵌入式单向空闲链表
  *
  * 每个空闲对象的前 8 字节存放下一个空闲对象的线性地址，最后一个对象写 0 (NULL)。
@@ -252,11 +278,11 @@ void *kmem_cache_alloc(kmem_cache_t *cache) {
 void *kmem_cache_alloc_node(kmem_cache_t *cache, uint8 nid) {
     if (cache == NULL) return NULL;
 
-    /* 1. 未指定节点或越界：零访存直接走本地快路径 */
-    if (nid == NUMA_NO_NODE || nid >= CONFIG_NUMA_NODES || nid == this_cpu_read(&percpu_cpu_desc.nid)) {
+    /* 1. 未指定节点、越界或恰好命中本地节点：直接转发至纯本地无锁快路径 */
+    if (nid == NUMA_NO_NODE || nid >= CONFIG_NUMA_NODES ||
+        nid == this_cpu_read(&percpu_cpu_desc.nid)) {
         return kmem_cache_alloc(cache);
     }
-
 
     /* 2. 跨节点零售路径：持目标节点锁从 partial_list 队头页弹出 1 个对象 */
     kmem_cache_node_t *n = &cache->node[nid];
@@ -381,40 +407,57 @@ int32 kmem_cache_free(kmem_cache_t *cache, void *object) {
 }
 
 /* =========================================================================
- * 3. 通用 kmalloc_node / kfree 与动态缓存池管理接口
+ * 3. 通用 kmalloc / kmalloc_node / kfree 与动态缓存池管理接口
  * ========================================================================= */
 
 /**
- * @brief 通用内核内存分配统一入口（kmalloc 通过传入 NUMA_NO_NODE 零开销复用）
+ * @brief 通用内核本地节点分配接口（直达 kmem_cache_alloc，零多余跳转与节点判断）
  *
  * 分流策略：
- *   - 1 .. 2048 B ：原样透传 nid 至 kmem_cache_alloc_node()（不提前读 %gs）；
- *   - 2049 B .. 4 MB：解析目标 nid（NUMA_NO_NODE/越界回退本地节点），直通 Buddy 分配。
+ *   - 1 .. 2048 B ：直达 kmem_cache_alloc(&kmalloc_cache[idx])；
+ *   - 2049 B .. 4 MB：直通本地 NUMA 节点 Buddy（2049..4096 B 命中 order=0 PCP 无锁缓存）。
  *
  * @param size 请求字节数
- * @param nid  目标 NUMA 节点 ID（传 NUMA_NO_NODE 默认使用本地节点）
  * @return void* 成功返回内核线性地址，失败返回 NULL
+ */
+void *kmalloc(uint64 size) {
+    if (size == 0ULL || size > KMALLOC_MAX_SIZE) {
+        return NULL;
+    }
+
+    if (size <= SLUB_MAX_OBJECT_SIZE) {
+        return kmem_cache_alloc(&kmalloc_cache[kmalloc_index(size)]);
+    }
+
+    uint8   nid  = this_cpu_read(&percpu_cpu_desc.nid);
+    page_t *page = buddy_alloc_pages_node(kmalloc_large_order(size), nid);
+    return (page != NULL) ? page_to_va(page) : NULL;
+}
+
+/**
+ * @brief 通用内核跨节点分配接口（在指定 NUMA 节点 nid 上分配）
+ *
+ * 分流策略：
+ *   - 1 .. 2048 B ：交由 kmem_cache_alloc_node(&kmalloc_cache[idx], nid)；
+ *   - 2049 B .. 4 MB：解析目标 nid（NUMA_NO_NODE/越界回退本地节点），直通目标节点 Buddy。
+ *
+ * @param size 请求字节数
+ * @param nid  目标 NUMA 节点 ID（传 NUMA_NO_NODE 或越界值时回退本地节点）
+ * @return void* 成功返回目标节点上的内核线性地址，失败返回 NULL
  */
 void *kmalloc_node(uint64 size, uint8 nid) {
     if (size == 0ULL || size > KMALLOC_MAX_SIZE) {
         return NULL;
     }
 
-    /* 路径 A：<= 2 KB 走 SLUB 9 档通用池（透传 nid，热路径免读本地 nid） */
     if (size <= SLUB_MAX_OBJECT_SIZE) {
-        uint32 aligned = object_size_align((uint32)size);
-        uint32 index   = (uint32)asm_tzcnt((uint64)aligned) - 3U; /* 8->0, 16->1, ..., 2048->8 */
-        return kmem_cache_alloc_node(&kmalloc_cache[index], nid);
+        return kmem_cache_alloc_node(&kmalloc_cache[kmalloc_index(size)], nid);
     }
 
-    /* 路径 B：> 2 KB 直通目标 NUMA 节点 Buddy（2049..4096 B 命中 order=0 PCP 无锁缓存） */
     if (nid >= CONFIG_NUMA_NODES) {
         nid = this_cpu_read(&percpu_cpu_desc.nid);
     }
-    uint64 pages = (size + PAGE_4K_SIZE - 1ULL) >> 12;
-    uint32 order = (pages <= 1ULL) ? 0U : (64U - (uint32)asm_lzcnt(pages - 1ULL));
-
-    page_t *page = buddy_alloc_pages_node(order, nid);
+    page_t *page = buddy_alloc_pages_node(kmalloc_large_order(size), nid);
     return (page != NULL) ? page_to_va(page) : NULL;
 }
 

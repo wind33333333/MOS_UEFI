@@ -16,10 +16,14 @@
 #define PG_BUDDY    3      /* 页面当前处于闲置状态，归属伙伴系统空闲链表 */
 #define PG_PCP       4  /* 修正：不再与 PG_BUDDY 冲突 */
 #define PG_RESERVED  5  /* 固件 / 低 1 MB / MMIO 不可释放保留页 */
+#define PG_SLUB_FROZEN          6U /**Slab 冻结态标志位（存储在 page_t.flags）：置 1 表示该 4 KB Slab 页当前正被某个 CPU 的 kmem_cache_cpu_t 独占；*/
 
 // NUMA Node ID 占据 flags 的最顶端 8 位 (Bit 56 ~ 63)
 #define PG_NID_SHIFT    56
 #define PG_NID_MASK     0xFFULL
+
+/** NUMA 默认节点哨兵值：传给 *_node 接口时表示不指定节点，自动回退至当前 CPU 本地节点 */
+#define NUMA_NO_NODE            0xFFU
 
 typedef struct kmem_cache_t kmem_cache_t;
 
@@ -137,8 +141,7 @@ static inline page_t *compound_head(page_t *page) {
 }
 
 page_t *buddy_alloc_pages_node(uint32 order, uint8 target_nid);
-// 兼容接口：暴露给外界的无状态调用
-#define NUMA_NO_NODE 0xFF
+
 static inline page_t *buddy_alloc_pages(uint32 order) {
     return buddy_alloc_pages_node(order, NUMA_NO_NODE);
 }
