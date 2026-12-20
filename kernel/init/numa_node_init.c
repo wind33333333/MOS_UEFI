@@ -239,7 +239,7 @@ static void srat_pass1_count(const uint8 *start, const uint8 *end,
                 mem_regions++;
             }
 
-            /* 向前扫描 [start, cursor) 检查该 phys_domain 是否已计过数 */
+            /* 向前扫描 [start, cursor) 检查该 phys_domain 是否已计过数 afaqa*/
             boolean seen = FALSE;
             const uint8 *scan = start;
             while (scan < cursor) {
