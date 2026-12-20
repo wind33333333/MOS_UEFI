@@ -215,7 +215,7 @@ static boolean madt_uid_seen_before(const madt_header_t *first,
  * 优势：单次申请节省 memblock 保留区槽位；各数组 64B 缓存行对齐，防止多核伪共享。
  * ⚠️ 接入注意：若你的 memblock_alloc() 直接返回虚拟地址，请去掉 pa_to_va() 转换。
  * ========================================================================= */
-static uint64 cpu_topo_alloc_dynamic_tables(uint32 nr_possible) {
+static uint64 cpu_info_alloc_dynamic_tables(uint32 nr_possible) {
     uint64 mask_bytes = (uint64)CPUMASK_WORDS_FOR(nr_possible) * sizeof(uint64);
 
     uint64 sz_hw        = CPU_TOPO_ALIGN64((uint64)nr_possible * sizeof(cpu_core_t));
@@ -309,7 +309,7 @@ void parse_cpu_info(void) {
     }
 
     /* 按精确核数通过 memblock 动态分配 5 个拓扑与掩码数组 */
-    uint64 alloc_bytes = cpu_topo_alloc_dynamic_tables(cap_possible);
+    uint64 alloc_bytes = cpu_info_alloc_dynamic_tables(cap_possible);
 
     /* =====================================================================
      * Pass 2：线性紧凑填充并去重，同时精确统计 nr_possible / nr_present / nr_online
