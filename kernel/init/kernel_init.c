@@ -123,8 +123,9 @@ void kernel_init(void) {
     buddy_system_init();                                        //初始化伙伴系统
     vmalloc_init();                                             //初始化vmalloc
 
-
     per_cpu_init();                                             //加载cpu资源
+
+
     apic_table_init();                                          //apic表初始化
     video_mem_map();                                            //映射显存到虚拟地址空间
     ioapic_init();                                              //初始化ioapic

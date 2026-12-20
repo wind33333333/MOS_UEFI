@@ -139,6 +139,37 @@ static inline uint32 cpu_aid_to_lid(uint32 aid) {
     return CPU_INVALID_ID;
 }
 
+
+static inline uint64 asm_rdgsbase(void) {
+    uint64 gsbase;
+    __asm__ __volatile__(
+        "rdgsbase %0 \n\t"
+        : "=r"(gsbase)
+        :
+        : "cc"
+    );
+    return gsbase;
+}
+
+static inline void asm_wrgsbase(void *gsbase) {
+    __asm__ __volatile__(
+        "wrgsbase %0 \n\t"
+        :
+        : "r"(gsbase)
+        : "cc"
+    );
+}
+
+static inline void asm_swapgs(void) {
+    __asm__ __volatile__(
+        "swapgs \n\t"
+        :
+        :
+        : "memory"
+    );
+}
+
+
 /* 解析 ACPI MADT，统计三项核数并通过 memblock 动态分配全部拓扑与掩码数组 */
 void parse_cpu_info(void);
 void cpu_enable_feature(void);

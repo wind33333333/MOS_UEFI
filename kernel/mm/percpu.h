@@ -443,32 +443,4 @@ static inline void percpu_setup_cpu_gs(uint32 logical_id) {
 }
 
 
-static inline uint64 asm_rdgsbase(void) {
-    uint64 gsbase;
-    __asm__ __volatile__(
-        "rdgsbase %0 \n\t"
-        : "=r"(gsbase)
-        :
-        : "cc"
-    );
-    return gsbase;
-}
-
-static inline void asm_wrgsbase(void *gsbase) {
-    __asm__ __volatile__(
-        "wrgsbase %0 \n\t"
-        :
-        : "r"(gsbase)
-        : "cc"
-    );
-}
-
-static inline void asm_swapgs(void) {
-    __asm__ __volatile__(
-        "swapgs \n\t"
-        :
-        :
-        : "memory"
-    );
-}
 
