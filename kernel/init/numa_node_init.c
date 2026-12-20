@@ -73,43 +73,41 @@ static boolean srat_extract_entry(const srat_entry_header_t *entry,
 /**
  * @brief 将稀疏物理 Proximity Domain 映射到紧凑连续的逻辑 Node ID（0 .. nr_possible_nodes - 1）
  *
- * @param phys_domain      32 位物理 Proximity Domain ID
- * @param registered_nodes 当前已注册的逻辑节点计数指针（不超过 nr_possible_nodes）
- * @return uint32          对应的逻辑 NUMA 节点 ID
+ * 依赖前置条件：numa_alloc_tables() 已将 pnid_table 全部初始化为 0xFFFFFFFFU。
+ *
+ * @param pnid   32 位物理 Proximity Domain ID
+ * @return uint32 对应的逻辑 NUMA 节点 ID
  */
-static uint32 get_or_create_logical_node(uint32 phys_domain, uint32 *registered_nodes) {
-    uint32  count = *registered_nodes;
-    uint32 *table = numa_info.phys_domain_table;
+static uint32 pnid_to_lnid(uint32 pnid) {
+    uint32  max_nodes = numa_info.nr_possible_nodes;
+    uint32 *table     = numa_info.pnid_table;
 
-    for (uint32 i = 0U; i < count; i++) {
-        if (table[i] == phys_domain) {
+    for (uint32 i = 0U; i < max_nodes; i++) {
+        if (table[i] == pnid) {
+            return i;          /* 已注册，直接返回逻辑节点 ID */
+        }
+        if (table[i] == NUMA_NO_NODE) {
+            table[i] = pnid;   /* 遇到首个空槽，原地注册并返回 */
             return i;
         }
     }
 
-    if (count >= numa_info.nr_possible_nodes || count == NUMA_NO_NODE) {
-        PR_ERROR("[NUMA] Logical node overflow (registered=%d, possible=%d)\n",
-                 count, numa_info.nr_possible_nodes);
-        while (1) asm_hlt();
-    }
-
-    table[count] = phys_domain;
-    (*registered_nodes)++;
-    return count;
+    PR_ERROR("[NUMA] Logical node overflow (possible=%d)\n", max_nodes);
+    while (1) asm_hlt();
 }
 
 /**
  * @brief 仅用于 SLIT 解析时，将逻辑 Node ID 反查回物理 Proximity Domain
  *
- * @param logical_node 逻辑 NUMA 节点 ID
+ * @param lnid 逻辑 NUMA 节点 ID
  * @return uint32      对应的 32 位物理 Proximity Domain，越界返回 0xFFFFFFFFU
  */
-static uint32 logical_node_to_phys_domain(uint32 logical_node) {
-    if (logical_node >= numa_info.nr_possible_nodes ||
-        numa_info.phys_domain_table == NULL) {
+static uint32 lnid_to_pnid(uint32 lnid) {
+    if (lnid >= numa_info.nr_possible_nodes ||
+        numa_info.pnid_table == NULL) {
         return 0xFFFFFFFFU;
     }
-    return numa_info.phys_domain_table[logical_node];
+    return numa_info.pnid_table[lnid];
 }
 
 
@@ -151,18 +149,18 @@ static void numa_alloc_tables(uint32 nr_nodes, uint32 mem_cap) {
 
     /* 2. 挂载虚拟地址指针（online_bitmap 与 numa_mem_region 已随 memblock_zalloc 清零） */
     numa_info.online_bitmap       = (uint64 *)pa_to_va(pa_bitmap);
-    numa_info.cpu_lid_to_numa_map = (uint32 *)pa_to_va(pa_cpu_map);
-    numa_info.phys_domain_table   = (uint32 *)pa_to_va(pa_domain);
+    numa_info.cpuid_to_lnid_table = (uint32 *)pa_to_va(pa_cpu_map);
+    numa_info.pnid_table   = (uint32 *)pa_to_va(pa_domain);
     numa_info.numa_distance       = (uint8  *)pa_to_va(pa_dist);
     numa_info.numa_mem_region     = (mem_cap > 0U) ? (numa_mem_region_t *)pa_to_va(pa_mem_reg) : NULL;
 
     /* 3. 填充非零安全初值 */
     for (uint32 i = 0U; i < nr_cpus; i++) {
-        numa_info.cpu_lid_to_numa_map[i] = NUMA_NO_NODE;
+        numa_info.cpuid_to_lnid_table[i] = NUMA_NO_NODE;
     }
 
     for (uint32 i = 0U; i < nr_nodes; i++) {
-        numa_info.phys_domain_table[i] = 0xFFFFFFFFU;
+        numa_info.pnid_table[i] = 0xFFFFFFFFU;
     }
 
     for (uint32 i = 0U; i < nr_nodes; i++) {
@@ -184,12 +182,12 @@ static void numa_init_uma_fallback(void) {
     PR_INFO("[ACPI] No valid SRAT topology found. Falling back to single-node UMA (Node 0).\n");
 
     numa_alloc_tables(1U, 0U);
-    numa_info.phys_domain_table[0] = 0U;
+    numa_info.pnid_table[0] = 0U;
     numa_set_node_online(0U);
 
     uint32 nr_cpus = (cpu_info.nr_possible_cpus > 0U) ? cpu_info.nr_possible_cpus : 1U;
     for (uint32 i = 0U; i < nr_cpus; i++) {
-        numa_info.cpu_lid_to_numa_map[i] = 0U;
+        numa_info.cpuid_to_lnid_table[i] = 0U;
     }
 }
 
@@ -296,7 +294,6 @@ static void acpi_parse_srat(void) {
     numa_alloc_tables(nr_nodes, mem_cap);
 
     /* Pass 2：正式填充物理-逻辑映射、CPU 绑定、内存领土与在线位图 */
-    uint32 registered_nodes = 0U;
     uint32 nr_possible_cpus = cpu_info.nr_possible_cpus;
     const uint8 *cursor = start;
 
@@ -306,12 +303,12 @@ static void acpi_parse_srat(void) {
             break;
         }
 
-        uint32  phys_domain = 0U;
+        uint32  pnid = 0U;
         boolean is_mem      = FALSE;
         boolean is_online   = FALSE;
 
-        if (srat_extract_entry(entry, &phys_domain, &is_mem, &is_online)) {
-            uint32 logical_node = get_or_create_logical_node(phys_domain, &registered_nodes);
+        if (srat_extract_entry(entry, &pnid, &is_mem, &is_online)) {
+            uint32 logical_node = pnid_to_lnid(pnid);
             if (is_online) {
                 numa_set_node_online(logical_node);
             }
@@ -320,7 +317,7 @@ static void acpi_parse_srat(void) {
                 const srat_apic_t *apic = (const srat_apic_t *)entry;
                 uint32 logical_cpu = cpu_aid_to_lid(apic->apic_id);
                 if (logical_cpu != 0xFFFFFFFFU && logical_cpu < nr_possible_cpus) {
-                    numa_info.cpu_lid_to_numa_map[logical_cpu] = logical_node;
+                    numa_info.cpuid_to_lnid_table[logical_cpu] = logical_node;
                 }
             } else if (entry->type == 1) {
                 const srat_memory_t *mem = (const srat_memory_t *)entry;
@@ -336,7 +333,7 @@ static void acpi_parse_srat(void) {
                 const srat_x2apic_t *x2apic = (const srat_x2apic_t *)entry;
                 uint32 logical_cpu = cpu_aid_to_lid(x2apic->x2apic_id);
                 if (logical_cpu != 0xFFFFFFFFU && logical_cpu < nr_possible_cpus) {
-                    numa_info.cpu_lid_to_numa_map[logical_cpu] = logical_node;
+                    numa_info.cpuid_to_lnid_table[logical_cpu] = logical_node;
                 }
             }
         }
@@ -350,8 +347,15 @@ static void acpi_parse_srat(void) {
         numa_set_node_online(0U);
     }
 
+    /* 打印所有逻辑 NID 与物理 NID 的映射关系及在线状态 */
     PR_INFO("[ACPI] SRAT parsing complete. Possible Nodes: %d, Online Nodes: %d.\n",
             numa_info.nr_possible_nodes, numa_info.nr_online_nodes);
+    for (uint32 lnid = 0U; lnid < numa_info.nr_possible_nodes; lnid++) {
+        PR_INFO("  [NUMA] LNID %d <-> PNID %d (%s)\n",
+                lnid,
+                numa_info.pnid_table[lnid],
+                numa_node_online(lnid) ? "ONLINE" : "OFFLINE");
+    }
 }
 
 /* =========================================================================
@@ -384,9 +388,9 @@ static void acpi_parse_slit(void) {
 
     /* 遍历所有逻辑节点对，将稀疏物理 SLIT 压缩存入紧凑的一维逻辑矩阵 */
     for (uint32 log_i = 0U; log_i < nr_nodes; log_i++) {
-        uint32 phys_i = logical_node_to_phys_domain(log_i);
+        uint32 phys_i = lnid_to_pnid(log_i);
         for (uint32 log_j = 0U; log_j < nr_nodes; log_j++) {
-            uint32 phys_j = logical_node_to_phys_domain(log_j);
+            uint32 phys_j = lnid_to_pnid(log_j);
 
             if ((uint64)phys_i >= phys_localities || (uint64)phys_j >= phys_localities) {
                 continue;
@@ -400,7 +404,7 @@ static void acpi_parse_slit(void) {
             uint8 dist = slit_ptr->entries[slit_idx];
             numa_info.numa_distance[(uint64)log_i * (uint64)nr_nodes + (uint64)log_j] = dist;
 
-            PR_INFO("  [SLIT] Logical Node %d -> Node %d : Distance %d\n", log_i, log_j, dist);
+            PR_INFO("  [SLIT] LNode %d -> LNode %d : Distance%d\n", log_i, log_j, dist);
         }
     }
 

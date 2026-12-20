@@ -41,10 +41,10 @@ typedef struct {
     uint64 *online_bitmap;              /* 在线节点位图，长度 ceil(nr_possible_nodes / 64) 个 uint64 */
 
     /* 热路径数组：逻辑 CPU ID -> 逻辑 NUMA Node ID（长度 nr_possible_cpus，未绑定为 NUMA_NO_NODE） */
-    uint32 *cpu_lid_to_numa_map;
+    uint32 *cpuid_to_lnid_table;
 
-    /* 核心映射表：下标为逻辑 Node ID，内容为 ACPI SRAT 32-bit 物理 Proximity Domain（长度 nr_possible_nodes） */
-    uint32 *phys_domain_table;
+    /* 核心映射表：下标为逻辑 Node ID，内容为 ACPI SRAT 32-bit 物理node id（长度 nr_possible_nodes） */
+    uint32 *pnid_table;
 
     /* 热路径一维扁平距离矩阵：元素为 ACPI SLIT 1 字节距离值，下标 [from * nr_possible_nodes + to] */
     uint8  *numa_distance;
@@ -72,7 +72,7 @@ void parse_numa_node(void);
  * @return uint32 逻辑 NUMA 节点 ID，未绑定返回 NUMA_NO_NODE
  */
 static inline uint32 cpu_lid_to_numa_lid(uint32 cpu_lid) {
-    return numa_info.cpu_lid_to_numa_map[cpu_lid];
+    return numa_info.cpuid_to_lnid_table[cpu_lid];
 }
 
 boolean numa_node_online(uint32 nid);
