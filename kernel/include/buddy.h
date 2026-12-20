@@ -36,7 +36,6 @@ typedef struct page_t {
     uint32 nid;           /*   所属逻辑 NUMA 节点 ID */
     uint32 refcount;      /*   原子引用计数（Buddy / COW / 页缓存共用） */
     uint8  order;         /*   页块阶数（0 .. MAX_ORDER） */
-    uint8  page_type;     /*   预留页类型标签（常规/SLUB/页表/DMA 等） */
 
     /* ================= 2. 公共链表槽 ================= */
     union {
