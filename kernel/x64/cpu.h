@@ -35,8 +35,7 @@ typedef struct {
 }cpu_model_t;
 
 typedef struct {
-    cpu_model_t model;                  /* cpu型号信息 */
-    cpu_core_t  *core;                /* 动态硬件拓扑数组，长度严格由 nr_possible_cpus 决定 */
+    cpu_core_t  *core;                   /* 动态硬件拓扑数组，长度严格由 nr_possible_cpus 决定 */
     uint32      *logicid_to_apicid;       /* 动态映射表：逻辑核号 -> 硬件 APIC ID */
     uint64      *possible_mask;           /* 动态位图：所有可能存在的 CPU (含热插拔预留核) */
     uint64      *present_mask;            /* 动态位图：开机时已启用的物理/虚拟 CPU */
@@ -44,6 +43,7 @@ typedef struct {
     uint32      nr_possible_cpus;        /* 系统最大可能核心数 (Enabled + Online Capable) */
     uint32      nr_present_cpus;         /* 开机时已启用的物理/虚拟核心数 (仅统计 Enabled == 1) */
     uint32      nr_online_cpus;          /* 当前已完成初始化并在线运行的核心数 */
+    cpu_model_t model;                  /* cpu型号信息 */
 } cpu_info_t;
 
 /*
