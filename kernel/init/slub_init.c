@@ -19,11 +19,10 @@ void slub_init(void) {
     uint64 cache_stride = slub_cache_struct_size(nr_nodes);
     uint64 total_bytes  = (uint64)KMALLOC_CACHE_SIZE * cache_stride;
 
-    /* 在 Buddy 接管前，通过 memblock 一次性按 64 B 对齐精确分配 9 个内置控制块并清零 */
-    uint64 meta_pa = memblock_zalloc(total_bytes, 64ULL);
+    /* 在 Buddy 接管前，通过 memblock 一次性分配 9 个内置控制块并清零 */
+    uint64 meta_pa = memblock_zalloc(total_bytes, 8);
     if (meta_pa == 0ULL) {
-        PR_ERROR("PANIC: [SLUB] memblock_zalloc failed for builtin kmalloc_cache (%lu bytes)\n",
-                 total_bytes);
+        PR_ERROR("PANIC: [SLUB] memblock_zalloc failed for builtin kmalloc_cache (%lu bytes)\n",total_bytes);
         while (1) asm_hlt();
     }
 

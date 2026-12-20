@@ -159,7 +159,7 @@ static void buddy_alloc_zones(void) {
 
     /* 1. 分配 64 B 对齐的动态 Zone 数组，杜绝跨节点 lock 伪共享 */
     uint64 zones_bytes = (uint64)nr_nodes * sizeof(numa_zone_t);
-    uint64 zones_pa    = memblock_zalloc(zones_bytes, 64ULL);
+    uint64 zones_pa    = memblock_zalloc(zones_bytes, 8);
     if (zones_pa == 0ULL) {
         PR_ERROR("PANIC: [BUDDY] memblock_zalloc failed for zones (nodes=%u, bytes=%lu)\n",
                  nr_nodes, zones_bytes);

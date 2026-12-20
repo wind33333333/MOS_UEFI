@@ -214,7 +214,7 @@ static boolean madt_uid_seen_before(const madt_header_t *first,
  *   - 常规只读表（core / logicid_to_apicid / possible_mask / present_mask）按 8 B 对齐；
  *   - 高频并发写表（online_mask）按 64 B 缓存行对齐，避免 AP 并发上线时与相邻数据伪共享。
  * ========================================================================= */
-static uint64 cpu_info_alloc_dynamic_tables(uint32 nr_possible) {
+static uint64 cpu_info_alloc_tables(uint32 nr_possible) {
     uint64 mask_bytes = (uint64)CPUMASK_WORDS_FOR(nr_possible) * sizeof(uint64);
     uint64 sz_hw      = (uint64)nr_possible * sizeof(cpu_core_t);
     uint64 sz_lid2aid = (uint64)nr_possible * sizeof(uint32);
@@ -223,7 +223,7 @@ static uint64 cpu_info_alloc_dynamic_tables(uint32 nr_possible) {
     uint64 pa_lid2aid  = memblock_zalloc(sz_lid2aid, 8ULL);
     uint64 pa_possible = memblock_zalloc(mask_bytes, 8ULL);
     uint64 pa_present  = memblock_zalloc(mask_bytes, 8ULL);
-    uint64 pa_online   = memblock_zalloc(mask_bytes, 64ULL);
+    uint64 pa_online   = memblock_zalloc(mask_bytes, 8ULL);
 
     if (pa_hw == 0ULL || pa_lid2aid == 0ULL ||
         pa_possible == 0ULL || pa_present == 0ULL || pa_online == 0ULL) {
@@ -305,7 +305,7 @@ void parse_cpu_info(void) {
     }
 
     /* 按精确核数通过 memblock 动态分配 5 个拓扑与掩码数组 */
-    uint64 alloc_bytes = cpu_info_alloc_dynamic_tables(cap_possible);
+    uint64 alloc_bytes = cpu_info_alloc_tables(cap_possible);
 
     /* =====================================================================
      * Pass 2：线性紧凑填充并去重，同时精确统计 nr_possible / nr_present / nr_online
