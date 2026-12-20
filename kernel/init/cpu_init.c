@@ -442,6 +442,15 @@ void parse_cpu_info(void) {
         cur = (madt_header_t *)((uint64)cur + cur->length);
     }
 
+    /* 打印处理器厂商、型号与频率信息 */
+    PR_INFO("[CPU] Vendor: %s | Model: %s | Base: %d MHz, Max: %d MHz, Bus: %d MHz\n",
+            cpu_info.model.manufacturer_name,
+            cpu_info.model.model_name,
+            cpu_info.model.fundamental_mhz,
+            cpu_info.model.maximum_mhz,
+            cpu_info.model.bus_mhz);
+
+    /* 打印全局拓扑汇总 */
     PR_OK("[CPU] Topology ready: possible=%d, present=%d, online=%d | MADT rev=%d, guest=%s | BSP APIC=%d, memblock=%ld B\n",
           cpu_info.nr_possible_cpus,
           cpu_info.nr_present_cpus,
@@ -450,6 +459,19 @@ void parse_cpu_info(void) {
           is_guest ? "YES" : "NO",
           cpu_info.core[0].apic_id,
           alloc_bytes);
+
+    /* 逐核打印逻辑 CPU ID 与物理 APIC ID 映射及硬件属性 */
+    for (uint32 i = 0; i < cpu_info.nr_possible_cpus; i++) {
+        const cpu_core_t *c = &cpu_info.core[i];
+        PR_INFO("  [CPU] Logical ID %d <-> Physical APIC ID %d (ACPI UID=%d, %s, %s, %s, NMI LINT=%d)\n",
+                c->logical_id,
+                c->apic_id,
+                c->acpi_proc_id,
+                (i == 0) ? "BSP" : "AP",
+                (c->flags & CPU_HW_FLAG_PRESENT) ? "PRESENT" : "HOTPLUG",
+                (c->flags & CPU_HW_FLAG_X2APIC) ? "x2APIC" : "LAPIC",
+                c->lint_nmi);
+    }
 }
 
 
