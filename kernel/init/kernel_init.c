@@ -119,8 +119,8 @@ void kernel_init(void) {
     memblock_set_node();                                        //给memblock内存打上numa节点标记
     kpage_table_init();                                         //初始化正式内核页表
     percpu_static_init();                                       //percpu静态区初始化
-    buddy_system_init();                                        //初始化伙伴系统
     slub_init();                                                //初始化slub内存分配器
+    buddy_system_init();                                        //初始化伙伴系统
     vmalloc_init();                                             //初始化vmalloc
 
 

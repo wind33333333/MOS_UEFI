@@ -83,7 +83,7 @@ typedef struct {
      *   - fallback_nids[1 .. fallback_count - 1] 为按距离升序排列的其余在线节点。
      */
     uint32      *fallback_nids;
-} __attribute__((aligned(64))) numa_zone_t;
+} numa_zone_t;
 
 /**
  * @brief 全局动态 NUMA 伙伴系统控制块

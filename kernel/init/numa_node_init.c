@@ -114,10 +114,7 @@ static uint32 logical_node_to_phys_domain(uint32 logical_node) {
 
 
 /**
- * @brief 按精确拓扑尺寸一次性从 memblock 分配所有动态 NUMA 元数据表并设置安全初值
- *
- * 内存布局（单次 64 B 对齐分配 + 8 B 对齐原地切片，零碎片、无中转函数）：
- *   [online_bitmap] -> [numa_mem_region] -> [cpu_lid_to_numa_map] -> [phys_domain_table] -> [numa_distance]
+ * @brief 按精确拓扑尺寸通过 memblock 按需逐表分配动态 NUMA 元数据表并设置安全初值
  *
  * 初始化后的默认状态：
  *   - online_bitmap / numa_mem_region 全 0（由后续 SRAT/UMA 逻辑按实测填充）；
@@ -126,7 +123,7 @@ static uint32 logical_node_to_phys_domain(uint32 logical_node) {
  *   - numa_distance 初始化为默认扁平拓扑（对角线 10，其余 20），即使无 SLIT 表也立即可用。
  *
  * @param nr_nodes 系统可能存在的逻辑 NUMA 节点总数（>= 1 且 < NUMA_NO_NODE）
- * @param mem_cap  待分配的 numa_mem_region 数组容量（可为 0）
+ * @param mem_cap  待分配的 numa_mem_region 数组容量（为 0 时不分配，指针置 NULL）
  */
 static void numa_alloc_tables(uint32 nr_nodes, uint32 mem_cap) {
     uint32 nr_cpus      = (cpu_info.nr_possible_cpus > 0U) ? cpu_info.nr_possible_cpus : 1U;
@@ -136,38 +133,30 @@ static void numa_alloc_tables(uint32 nr_nodes, uint32 mem_cap) {
     numa_info.nr_online_nodes   = 0U;
     numa_info.numa_mem_count    = 0U;
 
-    /* 1. 计算 5 张子表各自的字节大小 */
-    uint64 bitmap_bytes  = (uint64)bitmap_words * sizeof(uint64);
-    uint64 mem_reg_bytes = (mem_cap > 0U) ? ((uint64)mem_cap * sizeof(numa_mem_region_t)) : 0ULL;
-    uint64 cpu_map_bytes = (uint64)nr_cpus * sizeof(uint32);
-    uint64 domain_bytes  = (uint64)nr_nodes * sizeof(uint32);
-    uint64 dist_bytes    = (uint64)nr_nodes * (uint64)nr_nodes * sizeof(uint8);
+    /* 1. 按需逐表向 memblock 申请清零物理内存 */
+    uint64 pa_bitmap  = memblock_zalloc((uint64)bitmap_words * sizeof(uint64), 8ULL);
+    uint64 pa_cpu_map = memblock_zalloc((uint64)nr_cpus * sizeof(uint32), 8ULL);
+    uint64 pa_domain  = memblock_zalloc((uint64)nr_nodes * sizeof(uint32), 8ULL);
+    uint64 pa_dist    = memblock_zalloc((uint64)nr_nodes * (uint64)nr_nodes * sizeof(uint8), 8ULL);
+    uint64 pa_mem_reg = (mem_cap > 0U)
+                      ? memblock_zalloc((uint64)mem_cap * sizeof(numa_mem_region_t), 8ULL)
+                      : 0ULL;
 
-    /* 2. 按 8 字节对齐累加各表偏移并计算总字节数（尾端向上对齐至 64 B 缓存行） */
-    uint64 off_bitmap  = 0ULL;
-    uint64 off_mem_reg = align_up(off_bitmap  + bitmap_bytes,  8ULL);
-    uint64 off_cpu_map = align_up(off_mem_reg + mem_reg_bytes, 8ULL);
-    uint64 off_domain  = align_up(off_cpu_map + cpu_map_bytes, 8ULL);
-    uint64 off_dist    = align_up(off_domain  + domain_bytes,  8ULL);
-    uint64 total_bytes = align_up(off_dist    + dist_bytes,    8ULL);
-
-    /* 3. 向 memblock 一次性申请连续物理内存并整体清零 */
-    uint64 pa = memblock_zalloc(total_bytes, 8);
-    if (pa == 0ULL) {
-        PR_ERROR("PANIC: [NUMA] OOM allocating metadata tables (%lu bytes)\n", total_bytes);
+    if (pa_bitmap == 0ULL || pa_cpu_map == 0ULL || pa_domain == 0ULL ||
+        pa_dist == 0ULL || (mem_cap > 0U && pa_mem_reg == 0ULL)) {
+        PR_ERROR("PANIC: [NUMA] memblock_zalloc failed for metadata tables (nodes=%u, mem_cap=%u)\n",
+                 nr_nodes, mem_cap);
         while (1) asm_hlt();
     }
 
-    uint8 *base = (uint8 *)pa_to_va(pa);
+    /* 2. 挂载虚拟地址指针（online_bitmap 与 numa_mem_region 已随 memblock_zalloc 清零） */
+    numa_info.online_bitmap       = (uint64 *)pa_to_va(pa_bitmap);
+    numa_info.cpu_lid_to_numa_map = (uint32 *)pa_to_va(pa_cpu_map);
+    numa_info.phys_domain_table   = (uint32 *)pa_to_va(pa_domain);
+    numa_info.numa_distance       = (uint8  *)pa_to_va(pa_dist);
+    numa_info.numa_mem_region     = (mem_cap > 0U) ? (numa_mem_region_t *)pa_to_va(pa_mem_reg) : NULL;
 
-    /* 4. 原地切片挂载 5 张子表指针（online_bitmap 与 numa_mem_region 已随整体清零就绪） */
-    numa_info.online_bitmap       = (uint64 *)(base + off_bitmap);
-    numa_info.numa_mem_region     = (mem_cap > 0U) ? (numa_mem_region_t *)(base + off_mem_reg) : NULL;
-    numa_info.cpu_lid_to_numa_map = (uint32 *)(base + off_cpu_map);
-    numa_info.phys_domain_table   = (uint32 *)(base + off_domain);
-    numa_info.numa_distance       = (uint8  *)(base + off_dist);
-
-    /* 5. 填充非零安全初值 */
+    /* 3. 填充非零安全初值 */
     for (uint32 i = 0U; i < nr_cpus; i++) {
         numa_info.cpu_lid_to_numa_map[i] = NUMA_NO_NODE;
     }

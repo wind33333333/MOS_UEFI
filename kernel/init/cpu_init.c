@@ -207,47 +207,43 @@ static boolean madt_uid_seen_before(const madt_header_t *first,
 }
 
 /* 向上对齐到 64 字节缓存行边界，隔离只读映射表与可写在线位图防止伪共享 */
-#define CPU_TOPO_ALIGN64(size)  (((uint64)(size) + 63ULL) & ~63ULL)
+//#define CPU_TOPO_ALIGN64(size)  (((uint64)(size) + 63ULL) & ~63ULL)
 
 /* =========================================================================
- * 内部辅助 6：通过 memblock 一次性为 5 个动态数组分配连续内存并按 64B 切分
- * 布局：[ cpu_hw ] [ cpu_logicid_to_apicid ] [ possible_mask ] [ present_mask ] [ online_mask ]
- * 优势：单次申请节省 memblock 保留区槽位；各数组 64B 缓存行对齐，防止多核伪共享。
- * ⚠️ 接入注意：若你的 memblock_alloc() 直接返回虚拟地址，请去掉 pa_to_va() 转换。
+ * 内部辅助 6：通过 memblock 按需逐表分配 5 个动态拓扑数组并初始化
+ *   - 常规只读表（core / logicid_to_apicid / possible_mask / present_mask）按 8 B 对齐；
+ *   - 高频并发写表（online_mask）按 64 B 缓存行对齐，避免 AP 并发上线时与相邻数据伪共享。
  * ========================================================================= */
 static uint64 cpu_info_alloc_dynamic_tables(uint32 nr_possible) {
     uint64 mask_bytes = (uint64)CPUMASK_WORDS_FOR(nr_possible) * sizeof(uint64);
+    uint64 sz_hw      = (uint64)nr_possible * sizeof(cpu_core_t);
+    uint64 sz_lid2aid = (uint64)nr_possible * sizeof(uint32);
 
-    uint64 sz_hw        = CPU_TOPO_ALIGN64((uint64)nr_possible * sizeof(cpu_core_t));
-    uint64 sz_lid2aid   = CPU_TOPO_ALIGN64((uint64)nr_possible * sizeof(uint32));
-    uint64 sz_possible  = CPU_TOPO_ALIGN64(mask_bytes);
-    uint64 sz_present   = CPU_TOPO_ALIGN64(mask_bytes);
-    uint64 sz_online    = CPU_TOPO_ALIGN64(mask_bytes);
-    uint64 total_bytes  = sz_hw + sz_lid2aid + sz_possible + sz_present + sz_online;
+    uint64 pa_hw       = memblock_zalloc(sz_hw,      8ULL);
+    uint64 pa_lid2aid  = memblock_zalloc(sz_lid2aid, 8ULL);
+    uint64 pa_possible = memblock_zalloc(mask_bytes, 8ULL);
+    uint64 pa_present  = memblock_zalloc(mask_bytes, 8ULL);
+    uint64 pa_online   = memblock_zalloc(mask_bytes, 64ULL);
 
-    uint64 pa = memblock_zalloc(total_bytes, 8);
-    if (pa == 0) {
-        PR_ERROR("[CPU] memblock_alloc failed for topology tables (%ld bytes, nr_possible=%d)!\n",
-                 total_bytes, nr_possible);
+    if (pa_hw == 0ULL || pa_lid2aid == 0ULL ||
+        pa_possible == 0ULL || pa_present == 0ULL || pa_online == 0ULL) {
+        PR_ERROR("PANIC: [CPU] memblock_zalloc failed for topology tables (nr_possible=%u)!\n",
+                 nr_possible);
         while (1) asm_hlt();
-    }
+        }
 
-    uint8 *base = (uint8 *)pa_to_va(pa);
-
-    /* 按 64 字节边界依次切分 5 个动态指针 */
-    uint64 off = 0;
-    cpu_info.core                = (cpu_core_t *)(base + off); off += sz_hw;
-    cpu_info.logicid_to_apicid = (uint32   *)(base + off); off += sz_lid2aid;
-    cpu_info.possible_mask     = (uint64   *)(base + off); off += sz_possible;
-    cpu_info.present_mask      = (uint64   *)(base + off); off += sz_present;
-    cpu_info.online_mask       = (uint64   *)(base + off);
+    cpu_info.core              = (cpu_core_t *)pa_to_va(pa_hw);
+    cpu_info.logicid_to_apicid = (uint32     *)pa_to_va(pa_lid2aid);
+    cpu_info.possible_mask     = (uint64     *)pa_to_va(pa_possible);
+    cpu_info.present_mask      = (uint64     *)pa_to_va(pa_present);
+    cpu_info.online_mask       = (uint64     *)pa_to_va(pa_online);
 
     /* 将逻辑核号 -> APIC ID 查表数组初始化为无效哨兵 */
-    for (uint32 i = 0; i < nr_possible; i++) {
+    for (uint32 i = 0U; i < nr_possible; i++) {
         cpu_info.logicid_to_apicid[i] = CPU_INVALID_ID;
     }
 
-    return total_bytes;
+    return sz_hw + sz_lid2aid + mask_bytes * 3ULL;
 }
 
 /* =========================================================================
