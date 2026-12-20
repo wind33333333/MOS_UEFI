@@ -84,7 +84,7 @@ typedef struct {
 typedef struct {
     struct {
         uint64 pa;
-        uint32 order;
+        uint8 order;
     } items[VM_FREE_BATCH_CAP];
     uint32 count;
 } vm_free_batch_t;
@@ -231,7 +231,7 @@ static void free_batch_flush(vm_space_t *space, vm_tlb_batch_t *tlb_batch, vm_fr
  * @brief 将待回收物理页压入延迟释放批次（满槽时自动触发先刷 TLB 再释放）
  */
 static void free_batch_push(vm_space_t *space, vm_tlb_batch_t *tlb_batch,
-                            vm_free_batch_t *fb, uint64 pa, uint32 order) {
+                            vm_free_batch_t *fb, uint64 pa, uint8 order) {
     if (pa == 0ULL) return;
 
     if (order > MAX_ORDER) {

@@ -57,9 +57,9 @@ static inline uint32 buddy_local_nid(void) {
  * @param nid 目标逻辑 NUMA 节点 ID
  * @return page_t*  成功返回首页描述符，本 Zone 无可用块返回 NULL
  */
-static page_t *__buddy_alloc_locked(numa_zone_t *zone, uint32 order, uint32 nid) {
+static page_t *__buddy_alloc_locked(numa_zone_t *zone, uint8 order, uint32 nid) {
     page_t *page = NULL;
-    uint32 current_order = order;
+    uint8 current_order = order;
 
     /* 1. 从 order 阶向上搜寻第一个非空空闲链表 */
     while (current_order <= MAX_ORDER) {
@@ -104,7 +104,7 @@ static page_t *__buddy_alloc_locked(numa_zone_t *zone, uint32 order, uint32 nid)
  * @param order 页块阶数（0 .. MAX_ORDER）
  * @param nid   页块所属逻辑 NUMA 节点 ID
  */
-void __buddy_free_locked(numa_zone_t *zone, page_t *page, uint32 order, uint32 nid) {
+void __buddy_free_locked(numa_zone_t *zone, page_t *page, uint8 order, uint32 nid) {
     if ((page->flags & ((1U << PG_BUDDY) | (1U << PG_PCP))) != 0U) {
         PR_ERROR("PMM PANIC: Double free detected in buddy core! page=%p\n", page);
         return;
@@ -278,7 +278,7 @@ void pcp_drain_local(void) {
  * @param nid 目标逻辑 NUMA 节点 ID（传 NUMA_NO_NODE 走本核本地节点）
  * @return page_t*   成功返回首页描述符（refcount 已原子置 1），OOM 返回 NULL
  */
-page_t *buddy_alloc_pages_node(uint32 order, uint32 nid) {
+page_t *buddy_alloc_pages_node(uint8 order, uint32 nid) {
     if (order > MAX_ORDER || buddy_system.zones == NULL) return NULL;
 
     /* 1. 归一化本地节点与目标节点 ID */

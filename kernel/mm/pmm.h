@@ -29,22 +29,22 @@ void pmm_mark_buddy_ready(void);
  *   target_nid : 目标逻辑 NUMA 节点号（不指定时传 NUMA_NO_NODE）
  * 返回：物理页起始裸地址（4 KB 对齐），OOM 或参数非法返回 0ULL。
  */
-uint64 pmm_alloc_node(uint32 order, uint32 nid);
+uint64 pmm_alloc_node(uint8 order, uint32 nid);
 
 /*
  * 归还由 pmm_alloc_pages* 申请的物理页块：
  *   paddr : 物理页起始裸地址（传 0ULL 安全忽略）
  *   order : 阶数（仅在 memblock 早期阶段用于计算回收字节数；Buddy 阶段自动从 page_t 读取）
  */
-void pmm_free(uint64 paddr, uint32 order);
+void pmm_free(uint64 paddr, uint8 order);
 
 /* 无 NUMA 亲和性要求的便捷封装（Buddy 阶段默认走当前核本地 PCP） */
-static inline uint64 pmm_alloc(uint32 order) {
+static inline uint64 pmm_alloc(uint8 order) {
     return pmm_alloc_node(order, NUMA_NO_NODE);
 }
 
 /* 申请并清零指定 NUMA 节点的 2^order 张物理页（通过高半区直接映射清零） */
-static inline uint64 pmm_zalloc_node(uint32 order, uint32 nid) {
+static inline uint64 pmm_zalloc_node(uint8 order, uint32 nid) {
     uint64 paddr = pmm_alloc_node(order, nid);
     if (paddr != 0ULL) {
         asm_mem_set(pa_to_va(paddr), 0, PAGE_4K_SIZE << order);
@@ -53,6 +53,6 @@ static inline uint64 pmm_zalloc_node(uint32 order, uint32 nid) {
 }
 
 /* 申请并清零 2^order 张物理页 */
-static inline uint64 pmm_zalloc(uint32 order) {
+static inline uint64 pmm_zalloc(uint8 order) {
     return pmm_zalloc_node(order, NUMA_NO_NODE);
 }

@@ -185,7 +185,7 @@ static void buddy_alloc_zones(void) {
         zone->free_pages_count = 0ULL;
         zone->fallback_nids    = &buddy_system.fallback_pool[(uint64)n * (uint64)nr_nodes];
 
-        for (uint32 order = 0U; order <= MAX_ORDER; order++) {
+        for (uint8 order = 0U; order <= MAX_ORDER; order++) {
             list_head_init(&zone->free_area[order].list);
             zone->free_area[order].count = 0U;
         }
@@ -271,7 +271,7 @@ void buddy_system_init(void) {
         uint64 end_idx   = start_idx + count;
 
         while (start_idx < end_idx) {
-            uint32 order = MAX_ORDER;
+            uint8 order = MAX_ORDER;
             while (order > 0U) {
                 if ((start_idx & ((1ULL << order) - 1ULL)) == 0ULL &&
                     (start_idx + (1ULL << order) <= end_idx)) {

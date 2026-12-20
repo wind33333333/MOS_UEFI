@@ -50,9 +50,9 @@ uint64 slub_cache_struct_size(uint32 nr_nodes) {
  * @param object_size 原始对象字节数（1 .. 2048）
  * @return uint32     对齐后的对象步长（8, 16, 32, ..., 2048）
  */
-static inline uint32 object_size_align(uint32 object_size) {
+static inline uint16 object_size_align(uint16 object_size) {
     if (object_size <= 8U) return 8U;
-    return 1U << (32U - (uint32)asm_lzcnt((uint64)(object_size - 1U) << 32));
+    return 1U << (32U - (uint16)asm_lzcnt((uint64)(object_size - 1U) << 32));
 }
 
 /**
@@ -63,9 +63,9 @@ static inline uint32 object_size_align(uint32 object_size) {
  * @param size 请求字节数（1 .. 2048）
  * @return uint32 档位下标（0 .. 8）
  */
-static inline uint32 kmalloc_index(uint64 size) {
-    uint32 aligned = object_size_align((uint32)size);
-    return (uint32)asm_tzcnt((uint64)aligned) - 3U;
+static inline uint16 kmalloc_index(uint16 size) {
+    uint16 aligned = object_size_align((uint16)size);
+    return (uint16)asm_tzcnt((uint64)aligned) - 3U;
 }
 
 /**
@@ -90,9 +90,9 @@ static inline uint32 kmalloc_large_order(uint64 size) {
  * @param obj_size  单个对象步长（>= 8 B）
  * @param obj_count 本页总对象数量（>= 2）
  */
-static inline void free_list_init(void *start_ptr, uint32 obj_size, uint32 obj_count) {
+static inline void free_list_init(void *start_ptr, uint16 obj_size, uint16 obj_count) {
     char *cur = (char *)start_ptr;
-    for (uint32 i = 0U; i < obj_count - 1U; i++) {
+    for (uint16 i = 0U; i < obj_count - 1U; i++) {
         char *next_obj = cur + obj_size;
         *(uint64 *)cur = (uint64)next_obj;
         cur = next_obj;
@@ -114,7 +114,7 @@ static inline void free_list_init(void *start_ptr, uint32 obj_size, uint32 obj_c
  * @param object_size 原始对象字节数（须在 1 .. 2048 B 之间）
  * @return boolean    初始化成功返回 TRUE，参数越界或 alloc_percpu OOM 返回 FALSE
  */
-boolean kmem_cache_init(const char *cache_name, kmem_cache_t *cache, uint32 object_size) {
+boolean kmem_cache_init(const char *cache_name, kmem_cache_t *cache, uint16 object_size) {
     if (cache == NULL || object_size == 0U || object_size > SLUB_MAX_OBJECT_SIZE) {
         return FALSE;
     }
@@ -135,7 +135,7 @@ boolean kmem_cache_init(const char *cache_name, kmem_cache_t *cache, uint32 obje
     uint32 nr_nodes        = slub_nr_nodes();
     cache->name            = cache_name;
     cache->object_size     = aligned_size;
-    cache->object_per_slub = (uint32)(PAGE_4K_SIZE / aligned_size);
+    cache->object_per_slub = (uint16)(PAGE_4K_SIZE / aligned_size);
     cache->cpu_slub        = cpu_slub;
     cache->nr_nodes        = nr_nodes;
 
@@ -169,7 +169,7 @@ boolean kmem_cache_init(const char *cache_name, kmem_cache_t *cache, uint32 obje
  * @param object_size 单个对象字节数（1 .. 2048 B）
  * @return kmem_cache_t* 成功返回控制块指针，参数非法或 OOM 返回 NULL
  */
-kmem_cache_t *kmem_cache_create(const char *cache_name, uint32 object_size) {
+kmem_cache_t *kmem_cache_create(const char *cache_name, uint16 object_size) {
     if (object_size == 0U || object_size > SLUB_MAX_OBJECT_SIZE) {
         PR_ERROR("slub: kmem_cache_create '%s' invalid size %u (max %u)\n",
                  cache_name ? cache_name : "?", object_size, SLUB_MAX_OBJECT_SIZE);

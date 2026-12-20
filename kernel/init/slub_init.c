@@ -3,7 +3,7 @@
 
 /* 内部初始化原语与内置 9 档 kmalloc 指针表声明（定义于 slub.c） */
 extern uint64        slub_cache_struct_size(uint32 nr_nodes);
-extern boolean       kmem_cache_init(const char *cache_name, kmem_cache_t *cache, uint32 object_size);
+extern boolean       kmem_cache_init(const char *cache_name, kmem_cache_t *cache, uint16 object_size);
 extern kmem_cache_t *kmalloc_cache[KMALLOC_CACHE_SIZE];
 extern const char   *kmalloc_name[KMALLOC_CACHE_SIZE];
 
@@ -33,7 +33,7 @@ void slub_init(void) {
 
     /* 换算容纳 9 个内置控制块所需的最小 Buddy 阶数（常见 1~6 节点恒为 order = 0，仅 1 张 4 KB 页） */
     uint64 pages = (total_bytes + PAGE_4K_SIZE - 1ULL) >> 12;
-    uint32 order = (pages <= 1ULL) ? 0U : (64U - (uint32)asm_lzcnt(pages - 1ULL));
+    uint8 order = (pages <= 1ULL) ? 0U : (64U - (uint32)asm_lzcnt(pages - 1ULL));
     if (order > MAX_ORDER) {
         PR_ERROR("PANIC: [SLUB] Builtin cache metadata too large (%lu bytes, order=%d)\n",
                  total_bytes, order);
@@ -50,8 +50,8 @@ void slub_init(void) {
     asm_mem_set(meta_base, 0, (uint64)PAGE_4K_SIZE << order);
 
     /* 逐档切片并格式化 8, 16, 32, 64, 128, 256, 512, 1K, 2K 通用池 */
-    uint32 object_size = 8U;
-    for (uint32 i = 0U; i < KMALLOC_CACHE_SIZE; i++) {
+    uint16 object_size = 8U;
+    for (uint16 i = 0U; i < KMALLOC_CACHE_SIZE; i++) {
         kmalloc_cache[i] = (kmem_cache_t *)(meta_base + (uint64)i * cache_stride);
         if (!kmem_cache_init(kmalloc_name[i], kmalloc_cache[i], object_size)) {
             PR_ERROR("PANIC: [SLUB] Failed to initialize %s\n", kmalloc_name[i]);

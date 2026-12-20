@@ -17,7 +17,7 @@ void pmm_mark_buddy_ready(void) {
     __atomic_store_n(&g_pmm_buddy_ready, TRUE, __ATOMIC_RELEASE);
 }
 
-uint64 pmm_alloc_node(uint32 order, uint32 nid) {
+uint64 pmm_alloc_node(uint8 order, uint32 nid) {
     if (__builtin_expect(g_pmm_buddy_ready, 1)) {
         page_t *page = buddy_alloc_pages_node(order, nid);
         return (page != NULL) ? page_to_pa(page) : 0ULL;
@@ -30,7 +30,7 @@ uint64 pmm_alloc_node(uint32 order, uint32 nid) {
     return memblock_alloc_node(size, size, nid);
 }
 
-void pmm_free(uint64 paddr, uint32 order) {
+void pmm_free(uint64 paddr, uint8 order) {
     if (paddr == 0ULL) {
         return;
     }

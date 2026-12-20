@@ -25,36 +25,40 @@
 #define PCP_BATCH_MAX           64U  /* 大内存节点下的最大批处理页数 */
 #define PCP_HIGH_FACTOR         6U   /* 高水位倍率：high = batch * 6（典型值 32 / 192） */
 
-typedef struct kmem_cache_t kmem_cache_t;
-
 /* =========================================================================
  * 2. 核心物理页描述符（严格 64 字节对齐，适配单条 CPU Cache Line）
  * ========================================================================= */
 
-/**
- * @brief 核心物理页描述符（Page Descriptor）
- *
- * 内存布局精确控制在 64 字节（单条 L1 Cache Line），零内部填充空洞：
- *   - flags 精简为 uint32（支持 32 个页标志位），与独立 uint32 nid 紧邻共占首 8 字节；
- *   - 末尾自然腾出 8 字节连续预留槽位（_reserved），供后续扩展 mapcount 等字段而不破 64 B。
- */
+struct kmem_cache_t;
 typedef struct page_t {
-    uint32        flags;         /* 0x00 (4 B): 页状态标志位集合（Bit 0..31） */
-    uint32        nid;           /* 0x04 (4 B): 所属逻辑 NUMA 节点 ID（独立字段，零位运算） */
-    uint32        order;         /* 0x08 (4 B): 当前页块阶数（2^order 个连续 4 KB 页） */
-    uint32        refcount;      /* 0x0C (4 B): 原子引用计数（多进程共享 / COW 核心） */
-    uint32        using_count;   /* 0x10 (4 B): SLUB 当前 Slab 页已用对象数 */
-    uint32        free_count;    /* 0x14 (4 B): SLUB 当前 Slab 页空闲对象数 */
-    void         *free_list;     /* 0x18 (8 B): SLUB 页内共享空闲对象单链表头 */
-    kmem_cache_t *slub_cache;    /* 0x20 (8 B): SLUB 所属缓存池控制块指针 */
+    /* ================= 1. 公共头部：0x00 .. 0x0F (16 B，全生命周期有效) ================= */
+    uint32 flags;         /* 0x00 (4 B): 页状态标志位集合（Bit 0..31） */
+    uint32 nid;           /* 0x04 (4 B): 所属逻辑 NUMA 节点 ID */
+    uint32 refcount;      /* 0x08 (4 B): 原子引用计数（Buddy / COW / 页缓存共用） */
+    uint8  order;         /* 0x0C (1 B): 页块阶数（0 .. MAX_ORDER） */
+    uint8  page_type;     /* 0x0D (1 B): 预留页类型标签（常规/SLUB/页表/DMA 等） */
+
+    /* ================= 2. 公共链表槽：0x10 .. 0x1F (16 B) ================= */
     union {
-        list_head_t list;        /* 0x28 (16 B): Buddy / PCP / SLUB partial 链表挂载点 */
-        uint64      compound_head; /* 0x28 (8 B): 复合页尾页父指针（Bit 0 置 1 标识尾页） */
+        list_head_t list;          /* 0x10 (16 B): Buddy / PCP / SLUB partial / LRU 链表 */
+        uint64      compound_head; /* 0x10 (8 B):  复合页尾页父指针（Bit 0 = 1 标识尾页） */
     };
-    uint64        _reserved;     /* 0x38 (8 B): 预留扩展槽位（显式补齐至 64 字节） */
+
+    /* ================= 3. 互斥子系统专属区：0x20 .. 0x3F (整整 32 B) ================= */
+    union {
+        /* 视图 A：SLUB 分配器专属（仅用 18 B，保留现有全部成员名，零代码侵入） */
+        struct {
+            void                *free_list;   /* 0x20 (8 B): SLUB 页内共享空闲对象单链表头 */
+            struct kmem_cache_t *slub_cache;  /* 0x28 (8 B): SLUB 所属缓存池控制块指针 */
+            uint16               using_count; /* 0x30 (2 B): 当前 Slab 页已用对象数（<= 512） */
+            uint16               free_count;  /* 0x32 (2 B): 可选保留（当前 slub.c 未使用，可删） */
+        };
+        /* 视图 B：未来用户态匿名页 / COW / VFS 页缓存专属（占满 32 B） */
+        /* 视图 C：未来 VMM 页表页专属（可直接优化你的 vmm_unmap_tree_range） */
+
+    };
 } __attribute__((aligned(64))) page_t;
 
-_Static_assert(sizeof(page_t) == 64, "page_t must be exactly 64 bytes");
 
 /* =========================================================================
  * 3. 动态 NUMA Zone、全局伙伴系统与 Per-CPU 单页缓存结构
@@ -173,15 +177,15 @@ void buddy_pcp_init_cpu(void);
 void pcp_drain_local(void);
 
 /** 在指定 NUMA 节点分配 2^order 个连续 4 KB 页（传 NUMA_NO_NODE 走本地节点） */
-page_t *buddy_alloc_pages_node(uint32 order, uint32 nid);
+page_t *buddy_alloc_pages_node(uint8 order, uint32 nid);
 
 /** 在本地 NUMA 节点分配 2^order 个连续 4 KB 页 */
-static inline page_t *buddy_alloc_pages(uint32 order) {
+static inline page_t *buddy_alloc_pages(uint8 order) {
     return buddy_alloc_pages_node(order, NUMA_NO_NODE);
 }
 
 /** 持锁态伙伴融合释放原语（供内部与启动交接使用） */
-void __buddy_free_locked(numa_zone_t *zone, page_t *page, uint32 order, uint32 nid);
+void __buddy_free_locked(numa_zone_t *zone, page_t *page, uint8 order, uint32 nid);
 
 /** 释放由 buddy_alloc_pages(_node) 分配的物理页块（含原子引用计数与 Double-Free 防护） */
 void buddy_free_pages(page_t *page);

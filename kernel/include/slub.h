@@ -40,13 +40,13 @@ typedef struct kmem_cache_cpu_t {
 } kmem_cache_cpu_t;
 
 /**
- * @brief L2 NUMA 节点级共享后备池（64 字节对齐，彻底杜绝跨节点 list_lock 伪共享）
+ * @brief L2 NUMA 节点级共享后备池
  */
 typedef struct kmem_cache_node_t {
     uint32      list_lock;    /* 保护 partial_list 及本节点非冻结页的 free_list / using_count */
     uint32      nr_partial;   /* 当前挂在 partial_list 上的半满/滞回空 Slab 页数量 */
     list_head_t partial_list; /* 本 NUMA 节点可被同节点各核领用的半满 Slab 双向链表 */
-} __attribute__((aligned(64))) kmem_cache_node_t;
+} kmem_cache_node_t;
 
 /**
  * @brief SLUB 缓存池描述符（内置 9 档 kmalloc 池与自定义缓存池统一变长结构）
@@ -58,8 +58,8 @@ typedef struct kmem_cache_node_t {
  */
 typedef struct kmem_cache_t {
     const char        *name;            /* 缓存池名称（调试与日志观测用） */
-    uint32             object_size;     /* 向上对齐后的单个对象步长（8 .. 2048 B，2 的幂） */
-    uint32             object_per_slub; /* 单张 4 KB 页可切分的对象总数（2 .. 512） */
+    uint16             object_size;     /* 向上对齐后的单个对象步长（8 .. 2048 B，2 的幂） */
+    uint16             object_per_slub; /* 单张 4 KB 页可切分的对象总数（2 .. 512） */
     kmem_cache_cpu_t  *cpu_slub;        /* L1 每核私有快路径（alloc_percpu 分配的 0 基址偏移指针） */
     uint32             nr_nodes;        /* 动态分配的 NUMA 节点槽位数（与 nr_possible_nodes 一致） */
 
@@ -75,7 +75,7 @@ typedef struct kmem_cache_t {
 void          slub_init(void);
 
 /** 创建自定义 SLUB 对象缓存池（object_size 须在 1 .. 2048 B 之间，失败返回 NULL） */
-kmem_cache_t *kmem_cache_create(const char *cache_name, uint32 object_size);
+kmem_cache_t *kmem_cache_create(const char *cache_name, uint16 object_size);
 
 /** 销毁由 kmem_cache_create 创建的动态缓存池（调用方须确保所有对象已释放） */
 int32         kmem_cache_destroy(kmem_cache_t *cache);
