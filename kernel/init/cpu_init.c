@@ -463,7 +463,7 @@ void parse_cpu_info(void) {
     /* 逐核打印逻辑 CPU ID 与物理 APIC ID 映射及硬件属性 */
     for (uint32 i = 0; i < cpu_info.nr_possible_cpus; i++) {
         const cpu_core_t *c = &cpu_info.core[i];
-        PR_INFO("  [CPU] Logical ID %d <-> Physical APIC ID %d (ACPI UID=%d, %s, %s, %s, NMI LINT=%d)\n",
+        PR_INFO("[CPU] Logical ID %d <-> Physical APIC ID %d (ACPI UID=%d, %s, %s, %s, NMI LINT=%d)\n",
                 c->logical_id,
                 c->apic_id,
                 c->acpi_proc_id,
