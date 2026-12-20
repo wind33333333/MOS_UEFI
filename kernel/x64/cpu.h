@@ -140,7 +140,7 @@ static inline uint32 cpu_aid_to_lid(uint32 aid) {
 }
 
 /* 解析 ACPI MADT，统计三项核数并通过 memblock 动态分配全部拓扑与掩码数组 */
-void get_cpu_info(void);
+void parse_cpu_info(void);
 void cpu_enable_feature(void);
 void per_cpu_init(void);
 void ap_init(void);

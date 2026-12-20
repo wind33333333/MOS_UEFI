@@ -262,7 +262,7 @@ static uint64 cpu_topo_alloc_dynamic_tables(uint32 nr_possible) {
  *             并将 BSP 固定交换至 logical_id == 0，同步写入三张动态位图与映射表
  *   Pass 3 -> 绑定 Type 4 / Type 10 NMI LINT 引脚配置
  * ========================================================================= */
-void get_cpu_info(void) {
+void parse_cpu_info(void) {
 
     get_cpu_model_info();   //获取cpu型号
 

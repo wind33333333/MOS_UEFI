@@ -46,7 +46,7 @@ void vm_layout_init(void) {
         vm_layout.percpu_vaddr_end   = vm_layout.percpu_vaddr_start + 0x0004000000000000ULL; //percpu占用1PB
 
         // 【安全隔离】：留出 1 PB 的 Guard Hole！越过直接映射区后不可立即接盘。
-        vm_layout.vmalloc_start    = vm_layout.percpu_vaddr_end + 0x0004000000000000ULL;
+        vm_layout.vmalloc_start    = vm_layout.percpu_vaddr_end + 0x0004000000000000ULL; // Guard Hole: 1 PB
         vm_layout.vmalloc_end      = vm_layout.vmalloc_start + 0x0010000000000000ULL;    // vmalloc 占用4PB
 
         vm_layout.io_map_start     = vm_layout.vmalloc_end + 0x0004000000000000ULL;     // Guard Hole: 1 PB
@@ -68,7 +68,7 @@ void vm_layout_init(void) {
         vm_layout.percpu_vaddr_end   = vm_layout.percpu_vaddr_start + 0x0000010000000000ULL; //percpu占用1TB
 
         // 【安全隔离】：留出 1 TB 的 Guard Hole！
-        vm_layout.vmalloc_start    = vm_layout.percpu_vaddr_end  + 0x0000010000000000ULL;
+        vm_layout.vmalloc_start    = vm_layout.percpu_vaddr_end  + 0x0000010000000000ULL; // Guard Hole: 1 TB
         vm_layout.vmalloc_end      = vm_layout.vmalloc_start + 0x0000200000000000ULL;    // vmalloc 占用 32 TB
 
         vm_layout.io_map_start     = vm_layout.vmalloc_end + 0x0000010000000000ULL;     // Guard Hole: 1 TB
