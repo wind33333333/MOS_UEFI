@@ -30,7 +30,6 @@ typedef struct {
 
 extern memblock_t memblock;
 
-void parse_numa_node(void);
 void memblock_init(void);
 uint64 memblock_alloc_node(uint64 size, uint64 align, uint32 nid);
 // 通用兼容接口：谁不关心位置，就传 NUMA_NO_NODE
