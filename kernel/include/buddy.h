@@ -31,27 +31,26 @@
 
 struct kmem_cache_t;
 typedef struct page_t {
-    /* ================= 1. 公共头部：0x00 .. 0x0F (16 B，全生命周期有效) ================= */
-    uint32 flags;         /* 0x00 (4 B): 页状态标志位集合（Bit 0..31） */
-    uint32 nid;           /* 0x04 (4 B): 所属逻辑 NUMA 节点 ID */
-    uint32 refcount;      /* 0x08 (4 B): 原子引用计数（Buddy / COW / 页缓存共用） */
-    uint8  order;         /* 0x0C (1 B): 页块阶数（0 .. MAX_ORDER） */
-    uint8  page_type;     /* 0x0D (1 B): 预留页类型标签（常规/SLUB/页表/DMA 等） */
+    /* ================= 1. 公共头部： ================= */
+    uint32 flags;         /*   页状态标志位集合（Bit 0..31） */
+    uint32 nid;           /*   所属逻辑 NUMA 节点 ID */
+    uint32 refcount;      /*   原子引用计数（Buddy / COW / 页缓存共用） */
+    uint8  order;         /*   页块阶数（0 .. MAX_ORDER） */
+    uint8  page_type;     /*   预留页类型标签（常规/SLUB/页表/DMA 等） */
 
-    /* ================= 2. 公共链表槽：0x10 .. 0x1F (16 B) ================= */
+    /* ================= 2. 公共链表槽 ================= */
     union {
-        list_head_t list;          /* 0x10 (16 B): Buddy / PCP / SLUB partial / LRU 链表 */
-        uint64      compound_head; /* 0x10 (8 B):  复合页尾页父指针（Bit 0 = 1 标识尾页） */
+        list_head_t list;          /* Buddy / PCP / SLUB partial / LRU 链表 */
+        uint64      compound_head; /* 复合页尾页父指针（Bit 0 = 1 标识尾页） */
     };
 
-    /* ================= 3. 互斥子系统专属区：0x20 .. 0x3F (整整 32 B) ================= */
+    /* ================= 3. 互斥子系统专属区 ================= */
     union {
-        /* 视图 A：SLUB 分配器专属（仅用 18 B，保留现有全部成员名，零代码侵入） */
+        /* 视图 A：SLUB 分配器专属（仅用保留现有全部成员名，零代码侵入） */
         struct {
-            void                *free_list;   /* 0x20 (8 B): SLUB 页内共享空闲对象单链表头 */
-            struct kmem_cache_t *slub_cache;  /* 0x28 (8 B): SLUB 所属缓存池控制块指针 */
-            uint16               using_count; /* 0x30 (2 B): 当前 Slab 页已用对象数（<= 512） */
-            uint16               free_count;  /* 0x32 (2 B): 可选保留（当前 slub.c 未使用，可删） */
+            void                *free_list;   /* SLUB 页内共享空闲对象单链表头 */
+            struct kmem_cache_t *slub_cache;  /* SLUB 所属缓存池控制块指针 */
+            uint16               using_count; /* 当前 Slab 页已用对象数（<= 512） */
         };
         /* 视图 B：未来用户态匿名页 / COW / VFS 页缓存专属（占满 32 B） */
         /* 视图 C：未来 VMM 页表页专属（可直接优化你的 vmm_unmap_tree_range） */

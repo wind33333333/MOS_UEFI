@@ -57,14 +57,12 @@ typedef struct kmem_cache_node_t {
  *     动态分配，彻底消除编译期固定节点浪费与跨节点锁伪共享。
  */
 typedef struct kmem_cache_t {
-    const char        *name;            /* 缓存池名称（调试与日志观测用） */
-    uint16             object_size;     /* 向上对齐后的单个对象步长（8 .. 2048 B，2 的幂） */
-    uint16             object_per_slub; /* 单张 4 KB 页可切分的对象总数（2 .. 512） */
-    kmem_cache_cpu_t  *cpu_slub;        /* L1 每核私有快路径（alloc_percpu 分配的 0 基址偏移指针） */
-    uint32             nr_nodes;        /* 动态分配的 NUMA 节点槽位数（与 nr_possible_nodes 一致） */
-
-    /* L2 按 NUMA 节点隔离的动态共享后备池（C99 柔性数组，编译器自动对齐至 64 字节边界） */
-    kmem_cache_node_t  node[];
+    kmem_cache_cpu_t  *cpu_slub;     /* 0x00 (8 B): L1 最热路径指针，0 偏移直达 */
+    uint32             nr_nodes;     /* 0x08 (4 B): 动态 NUMA 节点槽位数（同缓存行免跨行读） */
+    uint16             object_size;  /* 0x0C (2 B): 对齐后的单个对象步长（8 .. 2048 B） */
+    uint16             object_count; /* 0x0E (2 B): 单张 4 KB 页的对象总数（2 .. 512） */
+    const char        *name;         /* 0x10 (8 B): 缓存池名称（低频调试/日志用） */
+    kmem_cache_node_t  node[];       /* 0x40 (64 B 对齐): 动态 NUMA 节点后备池 */
 } kmem_cache_t;
 
 /* =========================================================================

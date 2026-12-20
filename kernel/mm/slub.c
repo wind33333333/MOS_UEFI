@@ -135,7 +135,7 @@ boolean kmem_cache_init(const char *cache_name, kmem_cache_t *cache, uint16 obje
     uint32 nr_nodes        = slub_nr_nodes();
     cache->name            = cache_name;
     cache->object_size     = aligned_size;
-    cache->object_per_slub = (uint16)(PAGE_4K_SIZE / aligned_size);
+    cache->object_count = (uint16)(PAGE_4K_SIZE / aligned_size);
     cache->cpu_slub        = cpu_slub;
     cache->nr_nodes        = nr_nodes;
 
@@ -266,13 +266,12 @@ static page_t *new_slub(kmem_cache_t *cache, uint32 nid) {
     }
 
     void *va = page_to_va(slub);
-    free_list_init(va, cache->object_size, cache->object_per_slub);
+    free_list_init(va, cache->object_size, cache->object_count);
 
     slub->flags      |= (1U << PG_SLUB);
     slub->slub_cache  = cache;
     slub->free_list   = va;
     slub->using_count = 0U;
-    slub->free_count  = cache->object_per_slub;
     list_head_init(&slub->list);
 
     return slub;
@@ -320,7 +319,7 @@ void *kmem_cache_alloc(kmem_cache_t *cache) {
             /* 远程核已向 old_page 归还对象：直接接管其 free_list 继续无锁分配 */
             c->freelist           = old_page->free_list;
             old_page->free_list   = NULL;
-            old_page->using_count = cache->object_per_slub;
+            old_page->using_count = cache->object_count;
             spin_unlock(&old_node->list_lock);
 
             object      = c->freelist;
@@ -354,7 +353,7 @@ void *kmem_cache_alloc(kmem_cache_t *cache) {
         c->page               = new_page;
         c->freelist           = new_page->free_list;
         new_page->free_list   = NULL;
-        new_page->using_count = cache->object_per_slub;
+        new_page->using_count = cache->object_count;
     }
     spin_unlock(&n->list_lock);
 
@@ -371,7 +370,7 @@ void *kmem_cache_alloc(kmem_cache_t *cache) {
         c->page               = new_page;
         c->freelist           = new_page->free_list;
         new_page->free_list   = NULL;
-        new_page->using_count = cache->object_per_slub;
+        new_page->using_count = cache->object_count;
     }
 
     /* 从刚接管的新页弹出首个对象返回 */
@@ -517,7 +516,7 @@ int32 kmem_cache_free(kmem_cache_t *cache, void *object) {
                 object_slub->free_list   = NULL;
                 free_to_buddy            = TRUE;
             }
-        } else if (object_slub->using_count == cache->object_per_slub - 1U) {
+        } else if (object_slub->using_count == cache->object_count - 1U) {
             /* 状态跃迁：FULL -> PARTIAL，挂入节点共享后备池供同节点各核领用 */
             list_add(&object_slub->list, &n->partial_list);
             n->nr_partial++;
