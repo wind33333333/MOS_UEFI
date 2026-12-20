@@ -149,7 +149,10 @@ static void vmemmap_init(void) {
  * ========================================================================= */
 
 /**
- * @brief 按 numa_info.nr_possible_nodes 动态分配 zones 数组与扁平 fallback_pool
+ * @brief 按 numa_info.nr_possible_nodes 一次性动态分配 zones 数组与各节点降级路由切片
+ *
+ * 内存布局（单次 64 B 对齐 memblock_zalloc 原地切片，彻底移除 buddy_system.fallback_pool）：
+ *   [zones[0 .. nr_nodes-1] (64 B 对齐)] --(64 B 对齐隔离)--> [fallback_nids 扁平存储区]
  *
  * 必须在 memblock.memory 移交伙伴系统之前调用（此时 memblock 仍可分配启动元数据）。
  */
@@ -157,40 +160,35 @@ static void buddy_alloc_zones(void) {
     uint32 nr_nodes = (numa_info.nr_possible_nodes > 0U) ? numa_info.nr_possible_nodes : 1U;
     buddy_system.nr_nodes = nr_nodes;
 
-    /* 1. 分配 64 B 对齐的动态 Zone 数组，杜绝跨节点 lock 伪共享 */
-    uint64 zones_bytes = (uint64)nr_nodes * sizeof(numa_zone_t);
-    uint64 zones_pa    = memblock_alloc(zones_bytes, 8);
-    if (zones_pa == 0) {
-        PR_ERROR("[BUDDY] memblock_alloc failed for zones (nodes=%u, bytes=%lu)\n",
-                 nr_nodes, zones_bytes);
+    /* 1. 计算 zones 数组与扁平路由存储区的精确大小及 64 B 对齐偏移 */
+    uint64 zones_bytes  = (uint64)nr_nodes * sizeof(numa_zone_t);
+    uint64 pool_bytes   = (uint64)nr_nodes * (uint64)nr_nodes * sizeof(uint32);
+    uint64 off_fallback = align_up(zones_bytes, 64ULL);
+    uint64 total_bytes  = align_up(off_fallback + pool_bytes, 64ULL);
+
+    /* 2. 单次 64 B 对齐清零分配，杜绝跨节点 lock 伪共享与内存碎片 */
+    uint64 meta_pa = memblock_zalloc(total_bytes, 64ULL);
+    if (meta_pa == 0ULL) {
+        PR_ERROR("PANIC: [BUDDY] memblock_zalloc failed for zones & fallback (nodes=%u, bytes=%lu)\n",
+                 nr_nodes, total_bytes);
         while (1) asm_hlt();
     }
-    buddy_system.zones = (numa_zone_t *)pa_to_va((uint64)zones_pa);
 
-    /* 2. 一次性分配 nr_nodes * nr_nodes 扁平路由缓冲池，按行切片分给各 Zone */
-    uint64 pool_bytes = (uint64)nr_nodes * (uint64)nr_nodes * sizeof(uint32);
-    uint64 pool_pa    = memblock_alloc(pool_bytes, 8ULL);
-    if (pool_pa == 0) {
-        PR_ERROR("[BUDDY] memblock_alloc failed for fallback_pool (nodes=%u, bytes=%lu)\n",
-                 nr_nodes, pool_bytes);
-        while (1) asm_hlt();
-    }
-    buddy_system.fallback_pool = (uint32 *)pa_to_va((uint64)pool_pa);
+    uint8  *meta_base     = (uint8 *)pa_to_va(meta_pa);
+    uint32 *fallback_base = (uint32 *)(meta_base + off_fallback);
+    buddy_system.zones    = (numa_zone_t *)meta_base;
 
-    /* 3. 初始化各 Zone 自旋锁、空闲链表与路由切片指针 */
+    /* 3. 初始化各 Zone 空闲链表并挂接各自的降级路由切片（lock/count 已随 memblock_zalloc 清零） */
     for (uint32 n = 0U; n < nr_nodes; n++) {
         numa_zone_t *zone = &buddy_system.zones[n];
-        zone->lock             = 0U;
-        zone->fallback_count   = 0U;
-        zone->free_pages_count = 0ULL;
-        zone->fallback_nids    = &buddy_system.fallback_pool[(uint64)n * (uint64)nr_nodes];
+        zone->fallback_nids = &fallback_base[(uint64)n * (uint64)nr_nodes];
 
         for (uint8 order = 0U; order <= MAX_ORDER; order++) {
             list_head_init(&zone->free_area[order].list);
-            zone->free_area[order].count = 0U;
         }
     }
 }
+
 
 /**
  * @brief 为每个 NUMA Zone 预计算按 SLIT 物理距离升序排列的降级路由表

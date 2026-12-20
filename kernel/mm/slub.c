@@ -202,12 +202,11 @@ kmem_cache_t *kmem_cache_create(const char *cache_name, uint16 object_size) {
 int32 kmem_cache_destroy(kmem_cache_t *cache) {
     if (cache == NULL) return -1;
 
-    /* 拦截销毁内置 9 档 kmalloc 通用池 */
-    for (uint32 i = 0U; i < KMALLOC_CACHE_SIZE; i++) {
-        if (cache == kmalloc_cache[i]) {
-            return -1;
+    /* O(1) 拦截销毁内置 9 档 kmalloc 通用池 */
+    if ((uint64)cache >= (uint64)kmalloc_cache[0] &&
+        (uint64)cache <= (uint64)kmalloc_cache[KMALLOC_CACHE_SIZE - 1]) {
+        return -1;
         }
-    }
 
     /* 1. 回收各核当前冻结独占的活跃 Slab 页 */
     for (uint32 cpu = 0U; cpu < cpu_info.nr_possible_cpus; cpu++) {

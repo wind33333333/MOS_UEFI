@@ -93,9 +93,8 @@ typedef struct {
  */
 typedef struct {
     page_t      *vmemmap;       /* 全局 struct page 线性数组虚拟基址 */
-    uint32       nr_nodes;      /* 动态分配的 NUMA Zone 总数（>= 1，等于 nr_possible_nodes） */
     numa_zone_t *zones;         /* 动态每节点 Zone 数组（长度 nr_nodes，64 B 对齐） */
-    uint32      *fallback_pool; /* 所有 Zone 共享的扁平降级路由表存储池（nr_nodes * nr_nodes） */
+    uint32       nr_nodes;      /* 动态分配的 NUMA Zone 总数（>= 1，等于 nr_possible_nodes） */
 } buddy_system_t;
 
 /**
