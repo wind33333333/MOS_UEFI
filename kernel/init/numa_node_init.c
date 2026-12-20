@@ -149,7 +149,7 @@ static void numa_alloc_tables(uint32 nr_nodes, uint32 mem_cap) {
     uint64 off_cpu_map = align_up(off_mem_reg + mem_reg_bytes, 8ULL);
     uint64 off_domain  = align_up(off_cpu_map + cpu_map_bytes, 8ULL);
     uint64 off_dist    = align_up(off_domain  + domain_bytes,  8ULL);
-    uint64 total_bytes = align_up(off_dist    + dist_bytes,    64ULL);
+    uint64 total_bytes = align_up(off_dist    + dist_bytes,    8ULL);
 
     /* 3. 向 memblock 一次性申请连续物理内存并整体清零 */
     uint64 pa = memblock_zalloc(total_bytes, 8);
