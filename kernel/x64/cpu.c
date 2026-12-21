@@ -281,8 +281,8 @@ void per_cpu_init(void){
     apic_init();                                            //本地apic初始化
     uint32 apic_id = asm_rdmsr(APIC_ID_MSR);
     uint32 logical_id = cpu_aid_to_lid(apic_id);
-    percpu_setup_cpu_gs(logical_id);                        //设置bsp核gs基地址
-    gdt_tss_init(logical_id);
+    percpu_setup_cpu_gs(logical_id);                        //设置cpu核心gs基地址
+    gdt_tss_init();
     this_cpu_write(&percpu_cpu_desc.hwirq_rsp_top, (uint64)kmalloc(4096 * 4) + 4096 * 4); //给分配硬件堆栈
     asm_lidt();                                             // 装载 IDTR
     syscall_init();                                         //初始化系统调用

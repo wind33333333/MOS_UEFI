@@ -36,7 +36,7 @@ typedef struct{
     gdt_t *base;
 } __attribute__((packed)) gdt_ptr_t;
 
-extern gdt_t  percpu_gdt;
+
 extern tss_t  percpu_tss;
 
 
@@ -73,5 +73,5 @@ static inline void asm_ltr() {
 }
 
 
-void gdt_tss_init(uint32 logical_id);
+void gdt_tss_init();
 

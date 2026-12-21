@@ -35,10 +35,10 @@ PERCPU_ALIGNED(64) gdt_t  percpu_gdt = {
     .null_desc = 0,
     .kernel_code64_desc = KERNEL_CODE64_DESC,
     .kernel_data_desc = KERNEL_DATA_DESC,
-    .user_code64_desc = USER_CODE32_DESC,
+    .user_code32_desc = USER_CODE32_DESC,
     .user_data_desc = USER_DATA_DESC,
     .user_code64_desc = USER_CODE64_DESC,
-    .tss_desc = 0
+    .tss_desc = {0}
 }; /* 本核独立 GDT 表 */
 
 PERCPU_ALIGNED(64) tss_t  percpu_tss = {0}; /* 本核独立 TSS (含 RSP0 / IST 栈) */
@@ -71,9 +71,9 @@ static inline void set_tss_desc(uint64 *tss_desc_ptr, tss_t *tss) {
 }
 
 
-void gdt_tss_init(uint32 logical_id) {
-    gdt_t *gdt = per_cpu_ptr(gdt, logical_id);
-    tss_t *tss = per_cpu_ptr(tss, logical_id);
+void gdt_tss_init() {
+    gdt_t *gdt = this_cpu_ptr(&percpu_gdt);
+    tss_t *tss = this_cpu_ptr(&percpu_tss);
     set_tss_desc(gdt->tss_desc,tss);
     tss->rsp0 = (uint64)kmalloc(2*4096) + 2*4096;       // 内核栈 8K
     tss->ist1 = (uint64)kmalloc(2*4096) + 2*4096;       // 8: Double Fault (#DF) 双重故障 8K
