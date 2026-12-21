@@ -38,5 +38,5 @@ void video_mem_map(void) {
     uint32 *new_fb_vaddr = io_remap_wc(tmp_boot_info->frame_buffer_base,tmp_boot_info->frame_buffer_size);
     vm_unmap_range(&kernel_space,tmp_boot_info->frame_buffer_base,tmp_boot_info->frame_buffer_size,UNMAP_FLAG_NONE);
     Pos.FB_addr = new_fb_vaddr;
-    PR_INFO("Voide Memory Physics Address:%#lx -> Virtual Address:%#lx  Video Size:%#lx Resolution:%d * %d\n",tmp_boot_info->frame_buffer_base,Pos.FB_addr,Pos.FB_length,Pos.XResolution,Pos.YResolution);
+    PR_INFO("Voide Phy Addr:%#lx -> Virt Addr:%#lx Size:%#lx Resolution:%d * %d\n",tmp_boot_info->frame_buffer_base,Pos.FB_addr,Pos.FB_length,Pos.XResolution,Pos.YResolution);
 }
