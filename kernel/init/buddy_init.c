@@ -185,7 +185,6 @@ static void buddy_alloc_zones(void) {
         }
     }
 }
-
 /**
  * @brief 为每个 NUMA Zone 预计算按 SLIT 物理距离升序排列的降级路由表
  *
@@ -197,6 +196,9 @@ static void buddy_alloc_zones(void) {
  */
 void buddy_build_zonelists(void) {
     uint32 nr_nodes = buddy_system.nr_nodes;
+
+    PR_INFO("[BUDDY] Building NUMA fallback zonelists (possible=%d, online=%d):\n",
+            nr_nodes, numa_info.nr_online_nodes);
 
     for (uint32 target_nid = 0U; target_nid < nr_nodes; target_nid++) {
         numa_zone_t *zone  = &buddy_system.zones[target_nid];
@@ -230,6 +232,21 @@ void buddy_build_zonelists(void) {
         }
 
         zone->fallback_count = count;
+
+        /* 打印本节点最终降级路由链及对应 SLIT 距离 */
+        PR_INFO("  Node %d [%s] (count=%d): ",
+                target_nid,
+                numa_node_online(target_nid) ? "ONLINE " : "OFFLINE",
+                count);
+        for (uint32 i = 0U; i < count; i++) {
+            uint32 nid  = zone->fallback_nids[i];
+            uint8  dist = numa_node_distance(target_nid, nid);
+            if (i > 0U) {
+                color_printk(RED,BLACK," -> ");
+            }
+            color_printk(RED,BLACK,"%d(d=%d)", nid, (uint32)dist);
+        }
+        color_printk(RED,BLACK,"\n");
     }
 }
 
