@@ -19,7 +19,7 @@ void hpet_init(void) {
 
     // 1. 填充基地址，并获取 MMU 映射后的虚拟地址
     hpet_dev.phys_base_addr = hpet_table->acpi_generic_adderss.address;
-    hpet_dev.hw_regs = ioremap(hpet_dev.phys_base_addr,4096);
+    hpet_dev.hw_regs = io_remap(hpet_dev.phys_base_addr,4096);
 
     // 2. 读取全局能力寄存器并解析
     uint64 cap = hpet_dev.hw_regs->general_cap_id;

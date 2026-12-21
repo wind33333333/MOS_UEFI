@@ -3,6 +3,7 @@
 #include "moslib.h"
 #include "../include/vmm.h"
 #include "list.h"
+#include "../x64/numa_node.h"
 
 /**
  * @brief 离散虚拟内存管理核心描述符 (Virtual Memory Area)
@@ -27,17 +28,26 @@ typedef struct {
 // =========================================================================
 // 核心 API 声明
 // =========================================================================
-void *vmalloc(uint64 size);
+
+void *vmalloc_node(uint64 size, uint32 nid);
+
+/**
+ * @brief 在当前 CPU 本地 NUMA 节点上分配虚拟连续、物理离散的内核动态内存
+ */
+static inline void *vmalloc(uint64 size) {
+    return vmalloc_node(size, NUMA_NO_NODE);
+}
+
 void vfree(void *ptr);
 
-void *_ioremap(uint64 start_pa, uint64 size, uint64 flags);
-int32 ioreunmap(void *ptr);
+void *_io_remap(uint64 start_pa, uint64 size, uint64 flags);
+int32 io_reunmap(void *ptr);
 
-void *ioremap(uint64 start_pa, uint64 size);
-void *ioremap_wc(uint64 start_pa, uint64 size);
+void *io_remap(uint64 start_pa, uint64 size);
+void *io_remap_wc(uint64 start_pa, uint64 size);
 
-void *memremap(uint64 start_pa, uint64 size);
-int32 unmemremap(void *ptr);
+void *mem_remap(uint64 start_pa, uint64 size);
+int32 unmemA_remap(void *ptr);
 
 void *module_remap(uint64 start_pa, uint64 size);
 int32 unmodule_remap(void *ptr);

@@ -66,7 +66,7 @@ void ioapic_write_rte(struct ioapic_devive_t *dev, uint8 pin, ioapic_rte_t rte) 
 // 禁用指定 IOAPIC 的所有引脚中断
 // -------------------------------------------------------------
 void ioapic_disable_all_interrupts(struct ioapic_devive_t *dev) {
-    dev->ioapic_hw_res = ioremap(dev->phys_addr,4096);
+    dev->ioapic_hw_res = io_remap(dev->phys_addr,4096);
 
     // 1. 读取版本寄存器 (0x01)
     uint32 ver = ioapic_read(dev, IOAPIC_REG_VER);

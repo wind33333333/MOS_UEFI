@@ -396,41 +396,78 @@ void vmalloc_release_vaddr(uint64 va, uint64 size) {
 }
 
 /**
- * @brief 分配一段虚拟连续、物理离散的内核动态内存（OOM 或映射失败自动全量回滚）
+ * @brief 在指定 NUMA 节点上分配虚拟连续、物理离散的内核动态内存
+ *
+ * 设计要点：
+ *   1. 虚拟地址管理：在 vmalloc 虚拟区分配带尾部 4 KB 未映射 Guard Hole 的 VMA，
+ *      用于捕获驱动或子系统的尾部越界访存；
+ *   2. NUMA 软亲和策略：逐页调用 buddy_alloc_pages_node(0U, nid)：
+ *      - nid == NUMA_NO_NODE 或命中当前 CPU 本地节点时，自动走无锁 PCP 快路径；
+ *      - 指定远端节点时，直达目标 Zone 分配；若目标节点枯竭或离线，
+ *        由 Buddy 按预计算的 SLIT 距离路由表自动降级到最近在线节点；
+ *   3. 事务性全量回滚：任意一页物理分配 OOM 或页表映射失败，立即释放已分配页、
+ *      解除已建立映射（同步刷 TLB）并归还 VMA，保证零内存泄漏、零悬空页表项。
+ *
+ * @param size 申请字节数（> 0，自动向上 4 KB 对齐）
+ * @param nid  目标逻辑 NUMA 节点 ID（传 NUMA_NO_NODE 走本地节点）
+ * @return void* 成功返回虚拟基址，失败返回 NULL
  */
-void *vmalloc(uint64 size) {
-    if (size == 0ULL) return NULL;
-    size = PAGE_4K_ALIGN(size);
+void *vmalloc_node(uint64 size, uint32 nid) {
+    /* 1. 尺寸合法性与向上对齐溢出防护（避免极大 size 对齐后回绕为 0） */
+    if (size == 0ULL) {
+        return NULL;
+    }
+    uint64 aligned_size = PAGE_4K_ALIGN(size);
+    if (aligned_size == 0ULL) {
+        return NULL;
+    }
 
+    /* 2. 目标 NUMA 节点范围校验：仅允许 NUMA_NO_NODE 或有效逻辑节点槽位 */
+    if (nid != NUMA_NO_NODE && nid >= numa_info.nr_possible_nodes) {
+        PR_WARN("[VMALLOC] Invalid target NUMA node %d (nr_possible=%d)\n",
+                nid, numa_info.nr_possible_nodes);
+        return NULL;
+    }
+
+    /* 3. 在 vmalloc 虚拟区预留连续虚址（内部自动追加 4 KB Guard Hole 并挂入忙碌红黑树） */
     vmap_area_t *vmap = alloc_vmap_area(vm_layout.vmalloc_start, vm_layout.vmalloc_end,
-                                        size, PAGE_4K_SIZE, 0ULL, VM_ALLOC);
-    if (vmap == NULL) return NULL;
+                                        aligned_size, PAGE_4K_SIZE, 0ULL, VM_ALLOC);
+    if (vmap == NULL) {
+        return NULL;
+    }
 
+    /* 4. 按 4 KB 粒度逐页向目标 NUMA 节点申请物理页并建立内核读写不可执行（RW + NX）映射 */
     uint64 va         = vmap->va_start;
-    uint64 page_count = size >> PAGE_4K_SHIFT;
+    uint64 page_count = aligned_size >> PAGE_4K_SHIFT;
 
     while (page_count--) {
-        page_t *page = buddy_alloc_pages(0U);
+        /* 强制按 order=0 分配独立物理页，保证后续 vfree() 逐页回收与 Buddy 阶数严格一致 */
+        page_t *page = buddy_alloc_pages_node(0U, nid);
         if (page == NULL) {
             goto rollback;
         }
 
         if (vm_map_range(&kernel_space, va, page_to_pa(page), PAGE_4K_SIZE,
                          PAGE_KERNEL_DATA_RW) != VM_SUCCESS) {
+            /* 当前页尚未写入页表，须手动归还；此前已映射页交给 rollback 统一解映射并释放 */
             buddy_free_pages(page);
             goto rollback;
         }
+
         va += PAGE_4K_SIZE;
     }
+
     return (void *)vmap->va_start;
 
 rollback:
+    /* 5. 失败事务回滚：仅清理已完成映射的 [va_start, va) 区间并归还其底层物理页 */
     if (va > vmap->va_start) {
         vm_unmap_range(&kernel_space, vmap->va_start, va - vmap->va_start, UNMAP_FLAG_FREE_PHYS);
     }
     free_vmap_area(vmap);
     return NULL;
 }
+
 
 /**
  * @brief 释放由 vmalloc() 申请的虚拟内存及其底层物理页帧
@@ -464,7 +501,7 @@ static inline uint64 get_optimal_vmap_align(uint64 pa, uint64 size) {
 /**
  * @brief 外设寄存器映射引擎底层核心（支持页内非对齐偏移与 2M/1G 大页同余着色）
  */
-void *_ioremap(uint64 start_pa, uint64 size, uint64 flags) {
+void *_io_remap(uint64 start_pa, uint64 size, uint64 flags) {
     if (size == 0ULL) return NULL;
 
     uint64 offset       = start_pa & PAGE_4K_OFFSET_MASK;
@@ -491,21 +528,21 @@ void *_ioremap(uint64 start_pa, uint64 size, uint64 flags) {
 /**
  * @brief 映射外设寄存器（Weak Uncacheable）
  */
-void *ioremap(uint64 start_pa, uint64 size) {
-    return _ioremap(start_pa, size, PAGE_KERNEL_MMIO_WUC);
+void *io_remap(uint64 start_pa, uint64 size) {
+    return _io_remap(start_pa, size, PAGE_KERNEL_MMIO_WUC);
 }
 
 /**
  * @brief 映射外设显存等大吞吐区域（Write-Combining）
  */
-void *ioremap_wc(uint64 start_pa, uint64 size) {
-    return _ioremap(start_pa, size, PAGE_KERNEL_MMIO_WC);
+void *io_remap_wc(uint64 start_pa, uint64 size) {
+    return _io_remap(start_pa, size, PAGE_KERNEL_MMIO_WC);
 }
 
 /**
  * @brief 解除外设或系统保留 RAM 的虚拟映射（不释放底层物理帧）
  */
-int32 ioreunmap(void *ptr) {
+int32 io_reunmap(void *ptr) {
     if (ptr == NULL) return -1;
 
     uint64 aligned_va = (uint64)ptr & PAGE_4K_MASK;
@@ -523,7 +560,7 @@ int32 ioreunmap(void *ptr) {
  *
  * 自动处理非 4 KB 对齐的起始物理地址并在返回指针中补回页内偏移，映射失败自动回滚。
  */
-void *memremap(uint64 start_pa, uint64 size) {
+void *mem_remap(uint64 start_pa, uint64 size) {
     if (size == 0ULL) return NULL;
 
     uint64 offset       = start_pa & PAGE_4K_OFFSET_MASK;
@@ -546,8 +583,8 @@ void *memremap(uint64 start_pa, uint64 size) {
 /**
  * @brief 释放 memremap() 创建的虚拟映射（不释放固件/保留物理内存）
  */
-int32 unmemremap(void *ptr) {
-    return ioreunmap(ptr);
+int32 unmemA_remap(void *ptr) {
+    return io_reunmap(ptr);
 }
 
 /**
