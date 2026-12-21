@@ -242,11 +242,11 @@ void buddy_build_zonelists(void) {
             uint32 nid  = zone->fallback_nids[i];
             uint8  dist = numa_node_distance(target_nid, nid);
             if (i > 0U) {
-                color_printk(RED,BLACK," -> ");
+                color_printk(CYAN,BLACK," -> ");
             }
-            color_printk(RED,BLACK,"%d(d=%d)", nid, (uint32)dist);
+            color_printk(CYAN,BLACK,"%d(d=%d)", nid, (uint32)dist);
         }
-        color_printk(RED,BLACK,"\n");
+        color_printk(CYAN,BLACK,"\n");
     }
 }
 

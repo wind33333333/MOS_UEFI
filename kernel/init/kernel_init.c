@@ -123,17 +123,15 @@ void kernel_init(void) {
     buddy_system_init();                                        //初始化伙伴系统
     vmalloc_init();                                             //初始化vmalloc
 
-    per_cpu_init();                                             //加载cpu资源
-
-
     apic_table_init();                                          //apic表初始化
     video_mem_map();                                            //映射显存到虚拟地址空间
     ioapic_init();                                              //初始化ioapic
     hpet_init();                                                //hpet时钟和定时器初始化
     apic_time_init();                                           //apic时钟和定时器初始化
     timer_irq_init();                                           //定时器中断初始化
-    bsp_backup_mtrr_state();                                    //备份mtrr
+    per_cpu_init();                                             //每个cpu核心初始化
 
+    bsp_backup_mtrr_state();                                    //备份mtrr
     apply_alternatives();                                       //动态修复指令
     efi_runtime_service_init();                                 //映射efi运行时服务到虚拟地址空间
 

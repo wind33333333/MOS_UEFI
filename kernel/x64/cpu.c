@@ -286,7 +286,7 @@ void per_cpu_init(void){
     this_cpu_write(&percpu_cpu_desc.hwirq_rsp_top, (uint64)kmalloc(4096 * 4) + 4096 * 4); //给分配硬件堆栈
     asm_lidt();                                             // 装载 IDTR
     syscall_init();                                         //初始化系统调用
-    clockevent_per_cpu_init();                              //设置核心定时器
+    clockevent_init();                                      //设置核心定时器
     idle_task_init();                                       //空闲任务初始化
 
 }

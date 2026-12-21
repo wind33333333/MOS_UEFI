@@ -196,14 +196,18 @@ void clockevent_register(clockevent_t *ce) {
 }
 
 // 每个 CPU 核心从已注册的定时器池中自动绑定评分最高的一个
-void clockevent_per_cpu_init(void) {
+void clockevent_init(void) {
     clockevent_t *best = NULL;
     for (uint32 i = 0; i < g_ce_count; i++) {
         if (best == NULL || g_ce_list[i]->rating > best->rating) {
             best = g_ce_list[i];
         }
     }
-    //THIS_CCB->next_deadline_ns = get_uptime_ns() + 1000000000ULL;
+
+    if (best == NULL) {
+        PR_ERROR("CPU%d Clock Event Init Error!", this_cpu_read(&percpu_cpu_desc.logical_id));
+        while (1) asm_hlt();
+    }
     clockevent_switch(best);
 }
 
