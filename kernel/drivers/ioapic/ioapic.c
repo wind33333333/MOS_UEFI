@@ -63,9 +63,9 @@ void ioapic_write_rte(struct ioapic_devive_t *dev, uint8 pin, ioapic_rte_t rte) 
 #define IOAPIC_REG_VER     0x01
 
 // -------------------------------------------------------------
-// 禁用指定 IOAPIC 的所有引脚中断
+// 禁用IOAPIC
 // -------------------------------------------------------------
-void ioapic_disable_all_interrupts(struct ioapic_devive_t *dev) {
+void ioapic_disable(ioapic_devive_t *dev) {
     dev->ioapic_hw_res = io_remap(dev->phys_addr,4096);
 
     // 1. 读取版本寄存器 (0x01)
@@ -102,11 +102,8 @@ void ioapic_disable_all_interrupts(struct ioapic_devive_t *dev) {
     PR_INFO("IOAPIC Disabling all %d pa:%#lx va:%#lx \n",max_entries, dev->phys_addr,dev->ioapic_hw_res);
 }
 
-
-
-void ioapic_init(void) {
-
-    //禁用8259A
+//禁用8259A中断控制器
+void _8259A_disable(void) {
     asm_io_out8(0x21,0xff);     //禁用主8259A
     asm_io_out8(0xA1,0xff);     //禁用从8259A
 
@@ -121,10 +118,15 @@ void ioapic_init(void) {
     asm_io_out8(0x43,0xB0);
     asm_io_out8(0x42,0);
     asm_io_out8(0x42,0);        //禁用8054计时器2
+}
 
-    //仅用系统所有ioapic
+
+void ioapic_init(void) {
+    _8259A_disable();
+
+    //禁用系统所有ioapic
     for (uint32 i = 0; i < early_ioapic_info.ioapic_count; i++) {
-        ioapic_disable_all_interrupts(&early_ioapic_info.ioapic_devive[i]);
+        ioapic_disable(&early_ioapic_info.ioapic_devive[i]);
     }
 
 }

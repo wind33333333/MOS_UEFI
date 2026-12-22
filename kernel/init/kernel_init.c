@@ -122,9 +122,9 @@ void kernel_init(void) {
     slub_init();                                                //初始化slub内存分配器
     buddy_system_init();                                        //初始化伙伴系统
     vmalloc_init();                                             //初始化vmalloc
-
     video_mem_map();                                            //映射显存到虚拟地址空间
 
+    //下一步修改apic表，仅作ioapic提取。可以合并到ioapic_init
     apic_table_init();                                          //apic表初始化
     ioapic_init();                                              //初始化ioapic
     hpet_init();                                                //hpet时钟和定时器初始化
