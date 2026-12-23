@@ -1,7 +1,7 @@
 #pragma once
 
 #include "../include/moslib.h"
-#include "acpi_init.h"
+#include "acpi.h"
 
 typedef void VOID;
 typedef uint64 UINTN;

@@ -114,6 +114,7 @@ void kernel_init(void) {
     idt_init();                                                 //中断描述符表初始化
     boot_exception_init();                                      //0-31号临时异常注册
     memblock_init();                                            //初始化启动内存分配器
+    acpi_init();                                                //acpi初始化
     parse_cpu_info();                                           //解析cpu相关信息
     parse_numa_node();                                          //解析numa节点
     memblock_set_node();                                        //给memblock内存打上numa节点标记

@@ -434,4 +434,6 @@ typedef struct {
 #define ACPI_SIG_TPM2  ACPI_MAKE_SIG('T', 'P', 'M', '2') // TPM2：可信平台模块 2.0 表
 #define ACPI_SIG_ECDT  ACPI_MAKE_SIG('E', 'C', 'D', 'T') // ECDT：嵌入式控制器表 (笔记本电池、风扇控制)
 
+void acpi_init(void);
+boolean acpi_verify_checksum(const void *table, uint32 length);
 void* acpi_get_table(uint32 signature, uint32 index);

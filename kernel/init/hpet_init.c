@@ -1,4 +1,4 @@
-#include "acpi_init.h"
+#include "acpi.h"
 #include "../include/moslib.h"
 #include "../drivers/hpet/hpet.h"
 #include "../include/printk.h"

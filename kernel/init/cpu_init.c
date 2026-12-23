@@ -1,4 +1,4 @@
-#include "acpi_init.h"
+#include "acpi.h"
 #include "memblock_init.h"
 #include "moslib.h"
 #include "../x64/msr.h"

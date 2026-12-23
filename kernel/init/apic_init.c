@@ -1,7 +1,7 @@
 #include "apic_init.h"
 #include "../mm/percpu.h"
 #include "memblock_init.h"
-#include "acpi_init.h"
+#include "acpi.h"
 #include "slub.h"
 #include "../include/printk.h"
 #include "../x64/msr.h"
