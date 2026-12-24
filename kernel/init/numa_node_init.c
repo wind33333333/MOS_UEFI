@@ -1,5 +1,5 @@
 #include "../x64/numa_node.h"
-#include "../init/acpi_init.h"
+#include "../x64/acpi.h"
 #include "../x64/cpu.h"
 #include "memblock_init.h"
 #include "printk.h"
@@ -7,68 +7,6 @@
 /* =========================================================================
  * 0. 启动期内存分配与 SRAT 条目解析公共辅助原语
  * ========================================================================= */
-
-
-/**
- * @brief 统一解析单条 SRAT 记录，提取其物理 Proximity Domain 与属性
- *
- * Pass 1（统计扫描）与 Pass 2（正式填充）共用此解析函数，确保两遍语义完全一致：
- *   - Type 0 (Local APIC)：仅处理 Enabled(Bit 0)，对应节点视为 online；
- *   - Type 1 (Memory)    ：处理 Enabled(Bit 0) 或 HotPluggable(Bit 1)，仅 Enabled 置位 online；
- *   - Type 2 (x2APIC)    ：仅处理 Enabled(Bit 0)，对应节点视为 online。
- *
- * @param entry         当前 SRAT 子条目头部指针
- * @param out_domain    输出：32 位物理 Proximity Domain ID
- * @param out_is_mem    输出：是否为 Type 1 内存区域条目
- * @param out_is_online 输出：该条目是否证明所属节点当前在线（Enabled）
- * @return boolean      条目有效返回 TRUE，忽略或非法返回 FALSE
- */
-static boolean srat_extract_entry(const srat_entry_header_t *entry,
-                                  uint32  *out_domain,
-                                  boolean *out_is_mem,
-                                  boolean *out_is_online) {
-    if (entry->type == 0) {
-        /* Type 0: Local APIC 亲和性条目 */
-        if (entry->length < sizeof(srat_apic_t)) return FALSE;
-        const srat_apic_t *apic = (const srat_apic_t *)entry;
-        if ((apic->flags & 0x01U) == 0U) return FALSE;
-
-        /* 拼装 ACPI 历史遗留切分的 32 位物理 Proximity Domain */
-        *out_domain    = (uint32)apic->proximity_domain_lo |
-                         ((uint32)apic->proximity_domain_hi[0] << 8) |
-                         ((uint32)apic->proximity_domain_hi[1] << 16) |
-                         ((uint32)apic->proximity_domain_hi[2] << 24);
-        *out_is_mem    = FALSE;
-        *out_is_online = TRUE;
-        return TRUE;
-    }
-
-    if (entry->type == 1) {
-        /* Type 1: Memory 亲和性条目（Enabled 或 HotPluggable 均纳入 possible 拓扑） */
-        if (entry->length < sizeof(srat_memory_t)) return FALSE;
-        const srat_memory_t *mem = (const srat_memory_t *)entry;
-        if ((mem->flags & 0x03U) == 0U) return FALSE;
-
-        *out_domain    = mem->proximity_domain;
-        *out_is_mem    = TRUE;
-        *out_is_online = ((mem->flags & 0x01U) != 0U) ? TRUE : FALSE;
-        return TRUE;
-    }
-
-    if (entry->type == 2) {
-        /* Type 2: x2APIC 亲和性条目 */
-        if (entry->length < sizeof(srat_x2apic_t)) return FALSE;
-        const srat_x2apic_t *x2apic = (const srat_x2apic_t *)entry;
-        if ((x2apic->flags & 0x01U) == 0U) return FALSE;
-
-        *out_domain    = x2apic->proximity_domain;
-        *out_is_mem    = FALSE;
-        *out_is_online = TRUE;
-        return TRUE;
-    }
-
-    return FALSE;
-}
 
 /**
  * @brief 将稀疏物理 Proximity Domain 映射到紧凑连续的逻辑 Node ID（0 .. nr_possible_nodes - 1）
@@ -191,63 +129,116 @@ static void numa_init_uma_fallback(void) {
     }
 }
 
+/**
+ * @brief 统一解析单条 SRAT 子表记录，提取物理 Proximity Domain 与条目属性
+ *
+ * Pass 1（统计扫描）与 Pass 2（正式填充）共用本解析函数，保证两遍扫描语义严格一致：
+ *   - SRAT_TYPE_LAPIC  (0)：仅处理 Enabled (Bit 0)，对应节点视为 online；
+ *   - SRAT_TYPE_MEMORY (1)：处理 Enabled (Bit 0) 或 HotPluggable (Bit 1)，仅 Enabled 置位 online；
+ *   - SRAT_TYPE_X2APIC (2)：仅处理 Enabled (Bit 0)，对应节点视为 online。
+ *
+ * @param entry         当前 SRAT 子表只读头指针
+ * @param out_domain    输出：32 位物理 Proximity Domain ID
+ * @param out_is_mem    输出：是否为 Type 1 内存区域条目
+ * @param out_is_online 输出：该条目是否表明所属节点当前在线（Enabled）
+ * @return boolean      条目有效返回 TRUE，忽略或长度不足返回 FALSE
+ */
+static boolean srat_extract_entry(const srat_entry_header_t *entry,
+                                  uint32  *out_domain,
+                                  boolean *out_is_mem,
+                                  boolean *out_is_online) {
+    if (entry->type == SRAT_TYPE_LAPIC) {
+        /* Type 0：Local APIC 亲和性条目 */
+        if (entry->length < sizeof(srat_apic_t)) return FALSE;
+        const srat_apic_t *apic = (const srat_apic_t *)entry;
+        if ((apic->flags & 0x01U) == 0U) return FALSE;
+
+        /* 拼装 ACPI 规范中拆分存放的 32 位物理 Proximity Domain（低 8 位 + 高 24 位） */
+        *out_domain    = (uint32)apic->proximity_domain_lo |
+                         ((uint32)apic->proximity_domain_hi[0] << 8) |
+                         ((uint32)apic->proximity_domain_hi[1] << 16) |
+                         ((uint32)apic->proximity_domain_hi[2] << 24);
+        *out_is_mem    = FALSE;
+        *out_is_online = TRUE;
+        return TRUE;
+    }
+
+    if (entry->type == SRAT_TYPE_MEMORY) {
+        /* Type 1：物理内存区间亲和性条目（Enabled 或 HotPluggable 均纳入 possible 拓扑） */
+        if (entry->length < sizeof(srat_memory_t)) return FALSE;
+        const srat_memory_t *mem = (const srat_memory_t *)entry;
+        if ((mem->flags & 0x03U) == 0U) return FALSE;
+
+        *out_domain    = mem->proximity_domain;
+        *out_is_mem    = TRUE;
+        *out_is_online = ((mem->flags & 0x01U) != 0U) ? TRUE : FALSE;
+        return TRUE;
+    }
+
+    if (entry->type == SRAT_TYPE_X2APIC) {
+        /* Type 2：x2APIC 亲和性条目（支持 > 255 核系统） */
+        if (entry->length < sizeof(srat_x2apic_t)) return FALSE;
+        const srat_x2apic_t *x2apic = (const srat_x2apic_t *)entry;
+        if ((x2apic->flags & 0x01U) == 0U) return FALSE;
+
+        *out_domain    = x2apic->proximity_domain;
+        *out_is_mem    = FALSE;
+        *out_is_online = TRUE;
+        return TRUE;
+    }
+
+    return FALSE;
+}
+
 /* =========================================================================
  * 1. 两遍扫描解析 SRAT（System Resource Affinity Table）
  * ========================================================================= */
 
 /**
- * @brief SRAT Pass 1：只读预扫描，零临时数组统计精确的唯一节点数与内存区间数
+ * @brief SRAT Pass 1：基于游标宏只读预扫描，零临时数组统计精确的唯一节点数与内存区间数
  *
- * 利用 SRAT 表自身规模极小（通常几十条记录）的特点，通过前向比对已遍历条目去重，
+ * 借助 ACPI_SRAT_FOR_EACH 自动处理表边界与损坏条目截断，通过向前比对已遍历条目去重，
  * 彻底消除编译期固定缓冲区与最大节点数硬编码。
  *
- * @param start          SRAT 条目区起始地址（头部 + 48 B）
- * @param end            SRAT 表末尾边界地址
  * @param out_node_count 输出：唯一物理 Proximity Domain 总数（即 nr_possible_nodes）
  * @param out_mem_count  输出：有效 Type 1 内存区域条目总数
  */
-static void srat_pass1_count(const uint8 *start, const uint8 *end,
-                             uint32 *out_node_count, uint32 *out_mem_count) {
+static void srat_pass1_count(uint32 *out_node_count, uint32 *out_mem_count) {
     uint32 unique_nodes = 0U;
     uint32 mem_regions  = 0U;
 
-    const uint8 *cursor = start;
-    while (cursor + sizeof(srat_entry_header_t) <= end) {
-        const srat_entry_header_t *entry = (const srat_entry_header_t *)cursor;
-        if (entry->length < sizeof(srat_entry_header_t) || cursor + entry->length > end) {
-            break;
-        }
-
+    ACPI_SRAT_FOR_EACH(ACPI_SRAT_TYPE_ANY, entry) {
         uint32  domain    = 0U;
         boolean is_mem    = FALSE;
         boolean is_online = FALSE;
-        if (srat_extract_entry(entry, &domain, &is_mem, &is_online)) {
-            if (is_mem) {
-                mem_regions++;
-            }
 
-            /* 向前扫描 [start, cursor) 检查该 phys_domain 是否已计过数 afaqa*/
-            boolean seen = FALSE;
-            const uint8 *scan = start;
-            while (scan < cursor) {
-                const srat_entry_header_t *prev = (const srat_entry_header_t *)scan;
-                uint32  prev_domain = 0U;
-                boolean prev_mem    = FALSE;
-                boolean prev_online = FALSE;
-                if (srat_extract_entry(prev, &prev_domain, &prev_mem, &prev_online) &&
-                    prev_domain == domain) {
-                    seen = TRUE;
-                    break;
-                }
-                scan += prev->length;
-            }
+        if (!srat_extract_entry(entry, &domain, &is_mem, &is_online)) {
+            continue;
+        }
 
-            if (!seen) {
-                unique_nodes++;
+        if (is_mem) {
+            mem_regions++;
+        }
+
+        /* 从表头扫描至当前条目之前，检查该物理 Proximity Domain 是否已经统计过 */
+        boolean seen = FALSE;
+        ACPI_SRAT_FOR_EACH(ACPI_SRAT_TYPE_ANY, prev) {
+            if (prev == entry) {
+                break;
+            }
+            uint32  prev_domain = 0U;
+            boolean prev_mem    = FALSE;
+            boolean prev_online = FALSE;
+            if (srat_extract_entry(prev, &prev_domain, &prev_mem, &prev_online) &&
+                prev_domain == domain) {
+                seen = TRUE;
+                break;
             }
         }
 
-        cursor += entry->length;
+        if (!seen) {
+            unique_nodes++;
+        }
     }
 
     *out_node_count = unique_nodes;
@@ -255,31 +246,28 @@ static void srat_pass1_count(const uint8 *start, const uint8 *end,
 }
 
 /**
- * @brief 解析 ACPI SRAT，完成动态内存分配、CPU/内存亲和性绑定与在线位图置位
+ * @brief 解析 ACPI SRAT，完成动态表分配、CPU/内存亲和性绑定与在线位图置位
+ *
+ * 流程：
+ *   1. 检查 SRAT 主表存在性与最小头长度，缺失或无有效子表时平滑降级为单节点 UMA；
+ *   2. Pass 1 -> 统计精确的 nr_possible_nodes 与内存区间容量 mem_cap；
+ *   3. Alloc  -> 通过 memblock 动态分配所有 NUMA 拓扑表；
+ *   4. Pass 2 -> 建立物理-逻辑节点映射、绑定 CPU 所属节点、登记物理内存领土与在线位图；
+ *   5. 兜底保障至少 Node 0 在线，并打印完整 LNID <-> PNID 映射表。
  */
 static void acpi_parse_srat(void) {
-    srat_t *srat_ptr = acpi_get_table(ACPI_SIG_SRAT, 0);
-    if (srat_ptr == NULL) {
-        numa_init_uma_fallback();
-        return;
-    }
-
-    acpi_header_t *header = (acpi_header_t *)srat_ptr;
-    if (header->length <= 48U) {
+    const srat_t *srat_ptr = (const srat_t *)acpi_get_table(ACPI_SIG_SRAT, 0U);
+    if (srat_ptr == NULL || srat_ptr->header.length <= sizeof(srat_t)) {
         numa_init_uma_fallback();
         return;
     }
 
     PR_INFO("[ACPI] Parsing SRAT (two-pass dynamic discovery)...\n");
 
-    /* SRAT 头部固定偏移 48 字节（Standard ACPI Header 36 B + Reserved 12 B） */
-    const uint8 *start = (const uint8 *)srat_ptr + 48;
-    const uint8 *end   = (const uint8 *)srat_ptr + header->length;
-
-    /* Pass 1：精确统计逻辑节点数与内存区间容量 */
+    /* Pass 1：精确统计唯一逻辑节点数与有效内存区间容量 */
     uint32 nr_nodes = 0U;
     uint32 mem_cap  = 0U;
-    srat_pass1_count(start, end, &nr_nodes, &mem_cap);
+    srat_pass1_count(&nr_nodes, &mem_cap);
 
     if (nr_nodes == 0U) {
         numa_init_uma_fallback();
@@ -293,52 +281,47 @@ static void acpi_parse_srat(void) {
     /* 按实测拓扑精确分配所有动态表 */
     numa_alloc_tables(nr_nodes, mem_cap);
 
-    /* Pass 2：正式填充物理-逻辑映射、CPU 绑定、内存领土与在线位图 */
+    /* Pass 2：正式填充物理-逻辑映射、CPU 亲和性、内存领土与在线位图 */
     uint32 nr_possible_cpus = cpu_info.nr_possible_cpus;
-    const uint8 *cursor = start;
 
-    while (cursor + sizeof(srat_entry_header_t) <= end) {
-        const srat_entry_header_t *entry = (const srat_entry_header_t *)cursor;
-        if (entry->length < sizeof(srat_entry_header_t) || cursor + entry->length > end) {
-            break;
+    ACPI_SRAT_FOR_EACH(ACPI_SRAT_TYPE_ANY, entry) {
+        uint32  pnid      = 0U;
+        boolean is_mem    = FALSE;
+        boolean is_online = FALSE;
+
+        if (!srat_extract_entry(entry, &pnid, &is_mem, &is_online)) {
+            continue;
         }
 
-        uint32  pnid = 0U;
-        boolean is_mem      = FALSE;
-        boolean is_online   = FALSE;
-
-        if (srat_extract_entry(entry, &pnid, &is_mem, &is_online)) {
-            uint32 logical_node = pnid_to_lnid(pnid);
-            if (is_online) {
-                numa_set_node_online(logical_node);
-            }
-
-            if (entry->type == 0) {
-                const srat_apic_t *apic = (const srat_apic_t *)entry;
-                uint32 logical_cpu = cpu_aid_to_lid(apic->apic_id);
-                if (logical_cpu != 0xFFFFFFFFU && logical_cpu < nr_possible_cpus) {
-                    numa_info.cpuid_to_lnid_table[logical_cpu] = logical_node;
-                }
-            } else if (entry->type == 1) {
-                const srat_memory_t *mem = (const srat_memory_t *)entry;
-                if (numa_info.numa_mem_count < mem_cap) {
-                    numa_mem_region_t *region = &numa_info.numa_mem_region[numa_info.numa_mem_count];
-                    region->base            = mem->base_addr;
-                    region->size            = mem->length;
-                    region->node_id         = logical_node;
-                    region->is_hotpluggable = ((mem->flags & 0x02U) != 0U) ? TRUE : FALSE;
-                    numa_info.numa_mem_count++;
-                }
-            } else if (entry->type == 2) {
-                const srat_x2apic_t *x2apic = (const srat_x2apic_t *)entry;
-                uint32 logical_cpu = cpu_aid_to_lid(x2apic->x2apic_id);
-                if (logical_cpu != 0xFFFFFFFFU && logical_cpu < nr_possible_cpus) {
-                    numa_info.cpuid_to_lnid_table[logical_cpu] = logical_node;
-                }
-            }
+        /* 将稀疏 32 位物理 Proximity Domain 映射为紧凑逻辑节点 ID（0 .. nr_possible_nodes - 1） */
+        uint32 logical_node = pnid_to_lnid(pnid);
+        if (is_online) {
+            numa_set_node_online(logical_node);
         }
 
-        cursor += entry->length;
+        if (entry->type == SRAT_TYPE_LAPIC) {
+            const srat_apic_t *apic = (const srat_apic_t *)entry;
+            uint32 logical_cpu = cpu_aid_to_lid(apic->apic_id);
+            if (logical_cpu != 0xFFFFFFFFU && logical_cpu < nr_possible_cpus) {
+                numa_info.cpuid_to_lnid_table[logical_cpu] = logical_node;
+            }
+        } else if (entry->type == SRAT_TYPE_MEMORY) {
+            const srat_memory_t *mem = (const srat_memory_t *)entry;
+            if (numa_info.numa_mem_count < mem_cap) {
+                numa_mem_region_t *region = &numa_info.numa_mem_region[numa_info.numa_mem_count];
+                region->base            = mem->base_addr;
+                region->size            = mem->length;
+                region->node_id         = logical_node;
+                region->is_hotpluggable = ((mem->flags & 0x02U) != 0U) ? TRUE : FALSE;
+                numa_info.numa_mem_count++;
+            }
+        } else if (entry->type == SRAT_TYPE_X2APIC) {
+            const srat_x2apic_t *x2apic = (const srat_x2apic_t *)entry;
+            uint32 logical_cpu = cpu_aid_to_lid(x2apic->x2apic_id);
+            if (logical_cpu != 0xFFFFFFFFU && logical_cpu < nr_possible_cpus) {
+                numa_info.cpuid_to_lnid_table[logical_cpu] = logical_node;
+            }
+        }
     }
 
     /* 防御性保障：若异常固件把所有条目都只标为 HotPluggable 而未标 Enabled，强制 Node 0 在线 */

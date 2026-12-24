@@ -3,6 +3,9 @@
 
 #pragma pack(push,1)
 
+/* 通用变长子表通配符（遍历主表内全部子表条目） */
+#define ACPI_SUBTABLE_TYPE_ANY   0xFFU
+
 //region acpi通用头
 typedef struct {
     uint32 signature;        // 表的签名，例如 "XSDT" "ACPI" "HPET" "MCFG"
@@ -71,11 +74,18 @@ typedef struct{
 #define MADT_LAPIC_IS_USABLE(flags) \
     (((flags) & (MADT_LAPIC_FLAG_ENABLED | MADT_LAPIC_FLAG_ONLINE_CAPABLE)) != 0)
 
-/* MADT 子表条目类型常量 (ACPI 规范) */
-#define MADT_TYPE_LAPIC         0      /* Processor Local APIC (8 位 APIC ID) */
-#define MADT_TYPE_LAPIC_NMI     4      /* Local APIC NMI */
-#define MADT_TYPE_X2APIC        9      /* Processor Local x2APIC (32 位 APIC ID) */
-#define MADT_TYPE_X2APIC_NMI    10     /* Local x2APIC NMI */
+/* MADT 子表条目类型常量（补全其余常用条目，消除魔法数字） */
+#define MADT_TYPE_LAPIC          0U     /* Processor Local APIC (8 位 APIC ID) */
+#define MADT_TYPE_IOAPIC         1U     /* I/O APIC */
+#define MADT_TYPE_ISO            2U     /* Interrupt Source Override (ISA 中断重定向) */
+#define MADT_TYPE_NMI_SRC        3U     /* Non-Maskable Interrupt Source */
+#define MADT_TYPE_LAPIC_NMI      4U     /* Local APIC NMI */
+#define MADT_TYPE_LAPIC_ADDR_OVR 5U     /* Local APIC Address Override (64 位基址) */
+#define MADT_TYPE_X2APIC         9U     /* Processor Local x2APIC (32 位 APIC ID) */
+#define MADT_TYPE_X2APIC_NMI     10U    /* Local x2APIC NMI */
+#define MADT_TYPE_MP_WAKEUP      13U    /* Multiprocessor Wakeup Mailbox */
+#define ACPI_MADT_TYPE_ANY       ACPI_SUBTABLE_TYPE_ANY /* 通用变长子表通配符（遍历主表内全部子表条目） */
+
 
 typedef struct {
     madt_header_t   madt_header;        // 类型 0：Processor Local APIC 条目，长度通常为 8 字节
@@ -201,6 +211,11 @@ typedef struct {
     uint8 type;                // 0=LAPIC, 1=Memory, 2=x2APIC
     uint8 length;              // 该子结构体的总长度
 }srat_entry_header_t;
+
+#define SRAT_TYPE_LAPIC          0U     /* Local APIC 亲和性 */
+#define SRAT_TYPE_MEMORY         1U     /* 物理内存区间亲和性 */
+#define SRAT_TYPE_X2APIC         2U     /* Local x2APIC 亲和性 */
+#define ACPI_SRAT_TYPE_ANY       ACPI_SUBTABLE_TYPE_ANY
 
 // ==========================================================
 // Type 0: CPU LAPIC 亲和性 (Length: 16 Bytes)
@@ -434,6 +449,38 @@ typedef struct {
 #define ACPI_SIG_TPM2  ACPI_MAKE_SIG('T', 'P', 'M', '2') // TPM2：可信平台模块 2.0 表
 #define ACPI_SIG_ECDT  ACPI_MAKE_SIG('E', 'C', 'D', 'T') // ECDT：嵌入式控制器表 (笔记本电池、风扇控制)
 
+
+
+
 void acpi_init(void);
 boolean acpi_verify_checksum(const void *table, uint32 length);
 void* acpi_get_table(uint32 signature, uint32 index);
+
+
+const void *acpi_subtable_u8_next(uint32 signature, uint32 header_size,uint8 type, const void *prev);
+
+/**
+ * @brief 游标式遍历 ACPI MADT 子表条目
+ */
+const madt_header_t *acpi_madt_next(uint8 type, const madt_header_t *prev) {
+    return (const madt_header_t *)acpi_subtable_u8_next(
+        ACPI_SIG_APIC, (uint32)sizeof(madt_t), type, prev);
+}
+/* 便捷遍历宏 */
+#define ACPI_MADT_FOR_EACH(type, entry) \
+for (const madt_header_t *(entry) = acpi_madt_next((type), NULL); \
+(entry) != NULL; \
+(entry) = acpi_madt_next((type), (entry)))
+
+/**
+ * @brief 游标式遍历 ACPI SRAT 子表条目
+ */
+const srat_entry_header_t *acpi_srat_next(uint8 type, const srat_entry_header_t *prev) {
+    return (const srat_entry_header_t *)acpi_subtable_u8_next(
+        ACPI_SIG_SRAT, (uint32)sizeof(srat_t), type, prev);
+}
+
+#define ACPI_SRAT_FOR_EACH(type, entry) \
+for (const srat_entry_header_t *(entry) = acpi_srat_next((type), NULL); \
+(entry) != NULL; \
+(entry) = acpi_srat_next((type), (entry)))

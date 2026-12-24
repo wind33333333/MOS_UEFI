@@ -180,31 +180,6 @@ static boolean madt_extract_cpu_entry(const madt_header_t *hdr,
     return FALSE;
 }
 
-/* =========================================================================
- * 内部辅助 5：判断在当前 MADT 指针之前是否已出现过相同的 ACPI Processor UID
- * 说明：用于 Pass 1 零额外内存开销地完成 Type 0 / Type 9 去重计数。
- * ========================================================================= */
-static boolean madt_uid_seen_before(const madt_header_t *first,
-                                    const madt_header_t *limit,
-                                    uint8   madt_rev,
-                                    boolean is_guest,
-                                    uint32  target_uid) {
-    const madt_header_t *scan = first;
-    while ((uint64)scan + sizeof(madt_header_t) <= (uint64)limit) {
-        if (scan->length < sizeof(madt_header_t) || (uint64)scan + scan->length > (uint64)limit) {
-            break;
-        }
-        uint32 tmp_apic = 0, tmp_uid = 0;
-        uint8  tmp_flags = 0;
-        if (madt_extract_cpu_entry(scan, madt_rev, is_guest, &tmp_apic, &tmp_uid, &tmp_flags)) {
-            if (tmp_uid == target_uid) {
-                return TRUE;
-            }
-        }
-        scan = (const madt_header_t *)((uint64)scan + scan->length);
-    }
-    return FALSE;
-}
 
 /* 向上对齐到 64 字节缓存行边界，隔离只读映射表与可写在线位图防止伪共享 */
 //#define CPU_TOPO_ALIGN64(size)  (((uint64)(size) + 63ULL) & ~63ULL)
@@ -246,12 +221,32 @@ static uint64 cpu_info_alloc_tables(uint32 nr_possible) {
     return sz_hw + sz_lid2aid + mask_bytes * 3ULL;
 }
 
+/**
+ * @brief 检查 acpi_uid 在当前条目 stop_entry 之前是否已经出现过（Pass 1 无额外内存去重）
+ */
+static boolean madt_uid_seen_before(const madt_header_t *stop_entry,
+                                    uint8 madt_rev, boolean is_guest, uint32 target_uid) {
+    ACPI_MADT_FOR_EACH(ACPI_MADT_TYPE_ANY, scan) {
+        if (scan == stop_entry) {
+            break;
+        }
+        uint32 hw_apic_id = 0, acpi_uid = 0;
+        uint8  hw_flags   = 0;
+        if (madt_extract_cpu_entry(scan, madt_rev, is_guest, &hw_apic_id, &acpi_uid, &hw_flags)) {
+            if (acpi_uid == target_uid) {
+                return TRUE;
+            }
+        }
+    }
+    return FALSE;
+}
+
 /* =========================================================================
  * 核心入口：解析 ACPI MADT，动态分配内存、统计三项核心数并建立完整拓扑
  * 流程：
  *   Pass 1 -> 去重扫描 MADT，统计无上限的精确可能核数 cap_possible
- *   Alloc  -> 通过 memblock 一次性动态分配 5 个拓扑与位图数组
- *   Pass 2 -> 线性填充 cpu_hw[]、合并 Type 0 / Type 9 标志位，实时统计：
+ *   Alloc  -> 通过 memblock 动态分配 5 个拓扑与位图数组
+ *   Pass 2 -> 线性填充 core[]、合并 Type 0 / Type 9 标志位，实时统计：
  *               1) nr_possible_cpus (全部可用与热插拔预留槽位)
  *               2) nr_present_cpus  (仅统计 Enabled == 1，去重不重复累加)
  *               3) nr_online_cpus   (启动阶段初始化为 1，对应当前运行的 BSP)
@@ -260,42 +255,31 @@ static uint64 cpu_info_alloc_tables(uint32 nr_possible) {
  * ========================================================================= */
 void parse_cpu_info(void) {
 
-    get_cpu_model_info();   //获取cpu型号
+    get_cpu_model_info();   /* 获取 CPU 型号与频率 */
 
-    madt_t *madt = acpi_get_table(ACPI_SIG_APIC, 0);
+    const madt_t *madt = (const madt_t *)acpi_get_table(ACPI_SIG_APIC, 0U);
     if (!madt) {
         PR_ERROR("[CPU] No ACPI MADT table found!\n");
         while (1) asm_hlt();
     }
 
-    uint64         madt_end   = (uint64)madt + madt->acpi_header.length;
-    uint8          madt_rev   = madt->acpi_header.revision;
-    boolean        is_guest   = cpu_in_hypervisor();
-    madt_header_t *madt_first = (madt_header_t *)&madt->entry;
-    madt_header_t *cur        = NULL;
-
-    /* 读取当前正在执行初始化的 BSP 硬件 APIC ID */
-    uint32 bsp_apic_id = asm_rdmsr(APIC_ID_MSR);
+    uint8   madt_rev    = madt->acpi_header.revision;
+    boolean is_guest    = cpu_in_hypervisor();
+    uint32  bsp_apic_id = asm_rdmsr(APIC_ID_MSR); /* 读取当前运行 BSP 的硬件 APIC ID */
 
     /* =====================================================================
      * Pass 1：扫描 MADT 去重统计最大可能核数 (无编译期硬上限截断)
      * ===================================================================== */
     uint32 cap_possible = 0;
 
-    cur = madt_first;
-    while ((uint64)cur + sizeof(madt_header_t) <= madt_end) {
-        if (cur->length < sizeof(madt_header_t) || (uint64)cur + cur->length > madt_end) {
-            break; /* 防御损坏表项导致死循环或越界读 */
-        }
-
+    ACPI_MADT_FOR_EACH(ACPI_MADT_TYPE_ANY, cur) {
         uint32 hw_apic_id = 0, acpi_uid = 0;
         uint8  hw_flags   = 0;
         if (madt_extract_cpu_entry(cur, madt_rev, is_guest, &hw_apic_id, &acpi_uid, &hw_flags)) {
-            if (!madt_uid_seen_before(madt_first, cur, madt_rev, is_guest, acpi_uid)) {
+            if (!madt_uid_seen_before(cur, madt_rev, is_guest, acpi_uid)) {
                 cap_possible++;
             }
         }
-        cur = (madt_header_t *)((uint64)cur + cur->length);
     }
 
     if (cap_possible == 0) {
@@ -313,12 +297,7 @@ void parse_cpu_info(void) {
     uint32 filled      = 0;
     uint32 present_cnt = 0;
 
-    cur = madt_first;
-    while ((uint64)cur + sizeof(madt_header_t) <= madt_end) {
-        if (cur->length < sizeof(madt_header_t) || (uint64)cur + cur->length > madt_end) {
-            break;
-        }
-
+    ACPI_MADT_FOR_EACH(ACPI_MADT_TYPE_ANY, cur) {
         uint32 hw_apic_id = 0, acpi_uid = 0;
         uint8  hw_flags   = 0;
         if (madt_extract_cpu_entry(cur, madt_rev, is_guest, &hw_apic_id, &acpi_uid, &hw_flags)) {
@@ -353,7 +332,6 @@ void parse_cpu_info(void) {
                 filled++;
             }
         }
-        cur = (madt_header_t *)((uint64)cur + cur->length);
     }
 
     /* 强制保证当前运行的 BSP 固定占据 logical_id == 0 */
@@ -361,7 +339,7 @@ void parse_cpu_info(void) {
     for (uint32 i = 0; i < filled; i++) {
         if (cpu_info.core[i].apic_id == bsp_apic_id) {
             if (i != 0) {
-                cpu_core_t tmp       = cpu_info.core[0];
+                cpu_core_t tmp   = cpu_info.core[0];
                 cpu_info.core[0] = cpu_info.core[i];
                 cpu_info.core[i] = tmp;
             }
@@ -387,7 +365,7 @@ void parse_cpu_info(void) {
 
     /* 编排连续 logical_id，同步写入查表数组与三张动态 cpumask */
     for (uint32 i = 0; i < cpu_info.nr_possible_cpus; i++) {
-        cpu_info.core[i].logical_id     = i;
+        cpu_info.core[i].logical_id   = i;
         cpu_info.logicid_to_apicid[i] = cpu_info.core[i].apic_id;
 
         cpumask_set_cpu(cpu_info.possible_mask, i);
@@ -401,14 +379,9 @@ void parse_cpu_info(void) {
     /* =====================================================================
      * Pass 3：挂载 Local APIC (Type 4) 与 x2APIC (Type 10) NMI LINT 引脚配置
      * ===================================================================== */
-    cur = madt_first;
-    while ((uint64)cur + sizeof(madt_header_t) <= madt_end) {
-        if (cur->length < sizeof(madt_header_t) || (uint64)cur + cur->length > madt_end) {
-            break;
-        }
-
+    ACPI_MADT_FOR_EACH(ACPI_MADT_TYPE_ANY, cur) {
         if (cur->type == MADT_TYPE_LAPIC_NMI && cur->length >= sizeof(apic_nmi_entry_t)) {
-            apic_nmi_entry_t *ent = (apic_nmi_entry_t *)cur;
+            const apic_nmi_entry_t *ent = (const apic_nmi_entry_t *)cur;
             if (ent->apic_id == 0xFFU) {
                 for (uint32 i = 0; i < cpu_info.nr_possible_cpus; i++) {
                     cpu_info.core[i].lint_nmi = ent->lint;
@@ -423,7 +396,7 @@ void parse_cpu_info(void) {
                 }
             }
         } else if (cur->type == MADT_TYPE_X2APIC_NMI && cur->length >= sizeof(x2apic_nmi_entry_t)) {
-            x2apic_nmi_entry_t *ent = (x2apic_nmi_entry_t *)cur;
+            const x2apic_nmi_entry_t *ent = (const x2apic_nmi_entry_t *)cur;
             if (ent->x2apic_id == 0xFFFFFFFFU) {
                 for (uint32 i = 0; i < cpu_info.nr_possible_cpus; i++) {
                     cpu_info.core[i].lint_nmi = ent->lint;
@@ -438,8 +411,6 @@ void parse_cpu_info(void) {
                 }
             }
         }
-
-        cur = (madt_header_t *)((uint64)cur + cur->length);
     }
 
     /* 打印处理器厂商、型号与频率信息 */
@@ -473,7 +444,5 @@ void parse_cpu_info(void) {
                 c->lint_nmi);
     }
 }
-
-
 
 
