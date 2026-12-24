@@ -117,7 +117,6 @@ void kernel_init(void) {
     acpi_init();                                                //acpi初始化
     parse_cpu_info();                                           //解析cpu相关信息
     parse_numa_node();                                          //解析numa节点
-    memblock_set_node();                                        //给memblock内存打上numa节点标记
     kpage_table_init();                                         //初始化正式内核页表
     percpu_static_init();                                       //percpu静态区初始化
     slub_init();                                                //初始化slub内存分配器
