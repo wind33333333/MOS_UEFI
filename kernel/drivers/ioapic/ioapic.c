@@ -2,7 +2,6 @@
 #include "acpi.h"
 #include "slub.h"
 #include "printk.h"
-#include "vmalloc.h"
 
 /* 全局 IOAPIC 拓扑信息实例（由 ioapic_init 扫描 ACPI MADT 动态填充） */
 ioapic_info_t ioapic_info = {0};
@@ -51,7 +50,7 @@ static inline void ioapic_write_unlocked(ioapic_device_t *dev, uint8 index, uint
  *
  * @param madt ACPI MADT 主表只读指针（允许为 NULL）
  */
-static void _8259A_disable(const madt_t *madt) {
+static void _8259A_8254_disable(const madt_t *madt) {
     if (madt == NULL || (madt->flags & MADT_FLAG_PCAT_COMPAT) == 0U) {
         PR_INFO("[IOAPIC] MADT PCAT_COMPAT=0, skipping legacy 8259A disable.\n");
         return;
@@ -447,7 +446,7 @@ void ioapic_init(void) {
     const madt_t *madt = (const madt_t *)acpi_get_table(ACPI_SIG_APIC, 0U);
 
     /* 1. 优先处理传统 8259A（依赖 MADT 的 PCAT_COMPAT 标志位） */
-    _8259A_disable(madt);
+    _8259A_8254_disable(madt);
 
     if (madt == NULL) {
         PR_ERROR("[IOAPIC] ACPI MADT table not found, cannot initialize IOAPIC.\n");
