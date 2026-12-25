@@ -124,8 +124,6 @@ void kernel_init(void) {
     vmalloc_init();                                             //初始化vmalloc
     video_mem_map();                                            //映射显存到虚拟地址空间
 
-    //下一步修改apic表，仅作ioapic提取。可以合并到ioapic_init
-    apic_table_init();                                          //apic表初始化
     ioapic_init();                                              //初始化ioapic
     hpet_init();                                                //hpet时钟和定时器初始化
     apic_time_init();                                           //apic时钟和定时器初始化
