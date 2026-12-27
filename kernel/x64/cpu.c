@@ -1,6 +1,5 @@
 #include "cpu.h"
 #include "../init/alternative_init.h"
-#include "../init/apic_init.h"
 #include "gdt_tss.h"
 #include "idt.h"
 #include "irq_dispatcher.h"
@@ -329,7 +328,6 @@ void ap_main(void){
     //asm_lgdt(&bsp_gdt_ptr,0x8,0x10);
     //asm_ltr(TSS_DESCRIPTOR_START_INDEX*16+cpu_id*16);
     //asm_lidt(&idt_ptr);
-    apic_table_init();
     syscall_init();
     color_printk(GREEN, BLACK, " APICID:%d init successful\n",apic_id);
     while(1);
