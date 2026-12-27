@@ -242,8 +242,45 @@ extern ioapic_info_t ioapic_info;
  * 4. 对外 API 声明
  * ========================================================================= */
 
+/* =========================================================================
+ * 1. 底层无锁 MMIO 寄存器读写原语（调用方必须已持有 dev->lock 且关本地中断）
+ * ========================================================================= */
+
+/**
+ * @brief 读取 IOAPIC 内部 32 位寄存器（无锁版本）
+ *
+ * IOAPIC 采用“索引寄存器 IOREGSEL + 数据窗口 IOWIN”两步间接访问机制，
+ * 必须在关中断自旋锁保护下连续执行，防止多核或中断嵌套冲掉 reg_sel 索引。
+ */
+static inline uint32 ioapic_read_unlocked(const ioapic_device_t *dev, uint8 index) {
+    ioapic_hw_res_t *hw = dev->hw_res;
+    hw->reg_sel = (uint32)index;
+    return hw->reg_win;
+}
+
+/**
+ * @brief 写入 IOAPIC 内部 32 位寄存器（无锁版本）
+ */
+static inline void ioapic_write_unlocked(ioapic_device_t *dev, uint8 index, uint32 val) {
+    ioapic_hw_res_t *hw = dev->hw_res;
+    hw->reg_sel = (uint32)index;
+    hw->reg_win = val;
+}
+
+
 /** 扫描 ACPI MADT 构建全局 ioapic_info，禁用传统 8259A 并完成全部 IOAPIC 映射与清零屏蔽 */
 void ioapic_init(void);
+
+void _8259A_8254_disable(void);
+
+/** 纯硬件重置单个 IOAPIC（零内存分配/重映射）：将全部引脚写入安全屏蔽初始态 */
+void ioapic_reset_device(ioapic_device_t *dev);
+
+/** 深度休眠（S3）唤醒恢复单个 IOAPIC：将 shadow_rtes 全量回刷至断电复位后的硬件寄存器 */
+void ioapic_resume_device(ioapic_device_t *dev);
+
+/** 深度休眠（S3）全局唤醒恢复：重新禁用 8259A 并恢复全部 IOAPIC 的硬件重定向表 */
+void ioapic_resume(void);
 
 /** 根据全局系统中断号（GSI）反查归属的 IOAPIC 控制器及局部引脚号 */
 ioapic_device_t *ioapic_find_by_gsi(uint32 gsi, uint8 *out_pin);

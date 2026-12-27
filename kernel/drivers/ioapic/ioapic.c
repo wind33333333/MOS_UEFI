@@ -10,30 +10,7 @@ ioapic_info_t ioapic_info = {0};
 /* MADT 主表标志位：Bit 0 为 1 表示主板存在传统双 8259A PIC */
 #define MADT_FLAG_PCAT_COMPAT 0x01U
 
-/* =========================================================================
- * 1. 底层无锁 MMIO 寄存器读写原语（调用方必须已持有 dev->lock 且关本地中断）
- * ========================================================================= */
 
-/**
- * @brief 读取 IOAPIC 内部 32 位寄存器（无锁版本）
- *
- * IOAPIC 采用“索引寄存器 IOREGSEL + 数据窗口 IOWIN”两步间接访问机制，
- * 必须在关中断自旋锁保护下连续执行，防止多核或中断嵌套冲掉 reg_sel 索引。
- */
-static inline uint32 ioapic_read_unlocked(const ioapic_device_t *dev, uint8 index) {
-    ioapic_hw_res_t *hw = dev->hw_res;
-    hw->reg_sel = (uint32)index;
-    return hw->reg_win;
-}
-
-/**
- * @brief 写入 IOAPIC 内部 32 位寄存器（无锁版本）
- */
-static inline void ioapic_write_unlocked(ioapic_device_t *dev, uint8 index, uint32 val) {
-    ioapic_hw_res_t *hw = dev->hw_res;
-    hw->reg_sel = (uint32)index;
-    hw->reg_win = val;
-}
 
 /* =========================================================================
  * 2. 传统 8259A PIC 与 8254 PIT 安全禁用
@@ -51,7 +28,9 @@ static inline void ioapic_write_unlocked(ioapic_device_t *dev, uint8 index, uint
  *
  * @param madt ACPI MADT 主表只读指针（允许为 NULL）
  */
-static void _8259A_8254_disable(const madt_t *madt) {
+void _8259A_8254_disable() {
+    madt_t *madt = (madt_t *)acpi_get_table(ACPI_SIG_APIC, 0U);
+
     if (madt == NULL || (madt->flags & MADT_FLAG_PCAT_COMPAT) == 0U) {
         PR_INFO("[IOAPIC] MADT PCAT_COMPAT=0, skipping legacy 8259A disable.\n");
         return;
@@ -362,47 +341,23 @@ int32 ioapic_route_gsi(uint32 gsi, ioapic_rte_t rte) {
     return 0;
 }
 
-/* =========================================================================
- * 5. 单个 IOAPIC 硬件映射、版本探测与全引脚安全清零屏蔽
- * ========================================================================= */
 
 /**
- * @brief 映射单个 IOAPIC 的 MMIO 空间、探测硬件参数、分配影子 RTE 并屏蔽全部引脚
+ * @brief 纯硬件重置单个 IOAPIC：将全部引脚写入安全屏蔽初始态（零动态分配，可重复调用）
  *
- * @param dev 已填充 phys_addr / id / gsi_base 的 IOAPIC 描述符
- * @return boolean 初始化成功返回 TRUE，MMIO 映射失败返回 FALSE
+ * 将所有引脚配置为：
+ *   - Mask = 1（彻底屏蔽，待具体外设驱动显式注册后再解屏蔽）；
+ *   - Trigger = Edge、Polarity = High、Delivery = Fixed；
+ *   - Vector = 0x20（合法外部中断向量下界，防止硅片缺陷芯片误发 0x00 异常）。
+ * 同时经 ioapic_write_rte 自动同步更新 shadow_rtes。
+ *
+ * @param dev 已完成资源分配（hw_res 有效）的 IOAPIC 描述符
  */
-static boolean ioapic_setup_device(ioapic_device_t *dev) {
-    /* 1. 通过 vmalloc/ioremap 映射 4 KB 非缓存 MMIO 寄存器页 */
-    dev->hw_res = (ioapic_hw_res_t *)io_remap(dev->phys_addr, 4096ULL);
-    if (dev->hw_res == NULL) {
-        PR_ERROR("[IOAPIC] ioremap failed for IOAPIC id=%d pa=%#lx\n",
-                 (int32)dev->id, dev->phys_addr);
-        return FALSE;
+void ioapic_reset_device(ioapic_device_t *dev) {
+    if (dev == NULL || dev->hw_res == NULL || dev->max_intr_entries == 0U) {
+        return;
     }
 
-    /* 2. 读取版本寄存器 (0x01)：[7:0] 为硬件版本号，[23:16] 为 MRE（引脚总数 - 1） */
-    uint64 irq_flags;
-    spin_lock_irqsave(&dev->lock, &irq_flags);
-    uint32 ver = ioapic_read_unlocked(dev, IOAPIC_REG_VER);
-    spin_unlock_irqrestore(&dev->lock, irq_flags);
-
-    dev->version          = (uint8)(ver & 0xFFU);
-    dev->max_intr_entries = (uint16)(((ver >> 16) & 0xFFU) + 1U);
-
-    /* 3. 为该控制器分配清零的内存镜像 RTE 数组，加速后续 Mask/Unmask */
-    dev->shadow_rtes = (ioapic_rte_t *)kzalloc((uint64)dev->max_intr_entries * sizeof(ioapic_rte_t));
-    if (dev->shadow_rtes == NULL) {
-        PR_WARN("[IOAPIC] kzalloc shadow_rtes failed for id=%d, falling back to MMIO read.\n",
-                (int32)dev->id);
-    }
-
-    /*
-     * 4. 遍历全部引脚写入安全初始态：
-     *    - Mask = 1（彻底屏蔽，待具体外设驱动显式注册后再解屏蔽）；
-     *    - Trigger = Edge、Polarity = High、Delivery = Fixed；
-     *    - Vector = 0x20（合法外部中断向量下界，防止存在硅片缺陷的芯片误发 0x00 除零异常）。
-     */
     ioapic_rte_t safe_rte = IOAPIC_RTE_MAKE(
         0x20U,
         IOAPIC_DELIV_FIXED,
@@ -425,112 +380,50 @@ static boolean ioapic_setup_device(ioapic_device_t *dev) {
             (int32)(dev->gsi_base + (uint32)dev->max_intr_entries - 1U),
             dev->phys_addr,
             (uint64)dev->hw_res);
-    return TRUE;
 }
 
-/* =========================================================================
- * 6. IOAPIC 子系统初始化入口（扫描 ACPI MADT 动态构建拓扑）
- * ========================================================================= */
+/**
+ * @brief 深度休眠（S3）唤醒恢复单个 IOAPIC 的全部硬件重定向表项（零动态分配）
+ *
+ * S3 断电唤醒后，内核页表与 shadow_rtes 仍完好保留在 DRAM 中，但 IOAPIC 芯片内部
+ * 寄存器已复位。本函数直接把 shadow_rtes[] 逐条回刷进硬件；若启动期 shadow_rtes
+ * 分配失败，则回退为安全全屏蔽态。
+ *
+ * @param dev 目标 IOAPIC 设备描述符
+ */
+void ioapic_resume_device(ioapic_device_t *dev) {
+    if (dev == NULL || dev->hw_res == NULL || dev->max_intr_entries == 0U) {
+        return;
+    }
+
+    if (dev->shadow_rtes == NULL) {
+        ioapic_reset_device(dev);
+        return;
+    }
+
+    for (uint16 pin = 0U; pin < dev->max_intr_entries; pin++) {
+        ioapic_write_rte(dev, (uint8)pin, dev->shadow_rtes[pin]);
+    }
+}
 
 /**
- * @brief 初始化 IOAPIC 子系统
+ * @brief 深度休眠（S3）全局唤醒恢复入口
  *
- * 执行流程：
- *   1) 读取 ACPI MADT 主表，按 PCAT_COMPAT 标志安全重映射并禁用传统 8259A和8254；
- *   2) Pass 1 统计 MADT 中的 IOAPIC 控制器总数与 ISA ISO 重定向条目总数；
- *   3) 通过 kzalloc 精确分配 ioapic_info.devices 与 ioapic_info.isos 数组；
- *   4) Pass 2 填充 ISO 覆盖表与各 IOAPIC 描述符，依次完成 ioremap 与全引脚清零屏蔽。
- *
- * 前置依赖：acpi_init()、slub_init()、vmalloc_init() 均已完成。
+ * 必须在唤醒早期、开中断（sti）之前由 BSP 调用：
+ *   1) 重新屏蔽 8259A（防止 BIOS 唤醒路径将其重新打开）；
+ *   2) 逐颗回刷所有已初始化 IOAPIC 的全部 RTE。
  */
-void ioapic_init(void) {
-    const madt_t *madt = (const madt_t *)acpi_get_table(ACPI_SIG_APIC, 0U);
+void ioapic_resume(void) {
+    _8259A_8254_disable();
 
-    /* 1. 优先处理传统 8259A（依赖 MADT 的 PCAT_COMPAT 标志位） */
-    _8259A_8254_disable(madt);
-
-    if (madt == NULL) {
-        PR_ERROR("[IOAPIC] ACPI MADT table not found, cannot initialize IOAPIC.\n");
-        return;
-    }
-
-    /* 2. Pass 1：精确统计 MADT 中 IOAPIC 与 ISA ISO 条目数量 */
-    uint32 ioapic_cnt = 0U;
-    uint32 iso_cnt    = 0U;
-
-    ACPI_FOR_EACH_SUBTABLE(ACPI_SIG_APIC, MADT_TYPE_IOAPIC, ioapic_entry_t, e) {
-        (void)e;
-        ioapic_cnt++;
-    }
-
-    ACPI_FOR_EACH_SUBTABLE(ACPI_SIG_APIC, MADT_TYPE_ISO, interrupt_source_override_entry_t, iso) {
-        (void)iso;
-        iso_cnt++;
-    }
-
-    if (ioapic_cnt == 0U) {
-        PR_WARN("[IOAPIC] No IOAPIC entries found in ACPI MADT.\n");
-        return;
-    }
-
-    /* 3. 动态分配全局 IOAPIC 设备数组与 ISO 覆盖数组 */
-    ioapic_info.devices = (ioapic_device_t *)kzalloc((uint64)ioapic_cnt * sizeof(ioapic_device_t));
     if (ioapic_info.devices == NULL) {
-        PR_ERROR("PANIC: [IOAPIC] kzalloc failed for %d ioapic_device_t entries\n",
-                 (int32)ioapic_cnt);
-        while (1) asm_hlt();
-    }
-    ioapic_info.ioapic_count = ioapic_cnt;
-
-    if (iso_cnt > 0U) {
-        ioapic_info.isos = (ioapic_iso_t *)kzalloc((uint64)iso_cnt * sizeof(ioapic_iso_t));
-        if (ioapic_info.isos == NULL) {
-            PR_WARN("[IOAPIC] kzalloc failed for %d ISO entries, ISA overrides unavailable.\n",
-                    (int32)iso_cnt);
-        } else {
-            ioapic_info.iso_count = iso_cnt;
-        }
+        return;
     }
 
-    /* 4. Pass 2a：采集 MADT ISA Interrupt Source Override 覆盖记录 */
-    if (ioapic_info.isos != NULL) {
-        uint32 idx = 0U;
-        ACPI_FOR_EACH_SUBTABLE(ACPI_SIG_APIC, MADT_TYPE_ISO, interrupt_source_override_entry_t, iso) {
-            if (idx >= ioapic_info.iso_count) {
-                break;
-            }
-            ioapic_info.isos[idx].irq_source = iso->irq_source;
-            ioapic_info.isos[idx].gsi        = iso->global_system_interrupt;
-            ioapic_info.isos[idx].flags      = iso->flags;
-
-            PR_INFO("[IOAPIC] ISO: ISA IRQ %d -> GSI %d (flags=%#x)\n",
-                    (int32)iso->irq_source,
-                    (int32)iso->global_system_interrupt,
-                    (int32)iso->flags);
-            idx++;
-        }
+    for (uint32 i = 0U; i < ioapic_info.ioapic_count; i++) {
+        ioapic_resume_device(&ioapic_info.devices[i]);
     }
 
-    /* 5. Pass 2b：构建各 IOAPIC 描述符并执行 MMIO 映射与全引脚屏蔽 */
-    uint32 dev_idx    = 0U;
-    uint32 active_cnt = 0U;
-
-    ACPI_FOR_EACH_SUBTABLE(ACPI_SIG_APIC, MADT_TYPE_IOAPIC, ioapic_entry_t, e) {
-        if (dev_idx >= ioapic_info.ioapic_count) {
-            break;
-        }
-        ioapic_device_t *dev = &ioapic_info.devices[dev_idx];
-        dev->id        = e->ioapic_id;
-        dev->phys_addr = (uint64)e->ioapic_address;
-        dev->gsi_base  = e->global_system_interrupt_base;
-        dev->lock      = 0U;
-
-        if (ioapic_setup_device(dev) == TRUE) {
-            active_cnt++;
-        }
-        dev_idx++;
-    }
-
-    PR_OK("[IOAPIC] Initialized %d/%d IOAPIC controller(s), %d ISA ISO override(s).\n",
-          (int32)active_cnt, (int32)ioapic_info.ioapic_count, (int32)ioapic_info.iso_count);
+    PR_INFO("[IOAPIC] Resumed %d IOAPIC controller(s) from shadow RTEs.\n",
+            (int32)ioapic_info.ioapic_count);
 }
