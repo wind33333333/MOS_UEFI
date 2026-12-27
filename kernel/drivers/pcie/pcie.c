@@ -1,5 +1,5 @@
 #include "pcie.h"
-#include "../../init/acpi_init.h"
+#include "../x64/acpi.h"
 #include "printk.h"
 #include "slub.h"
 #include "vmalloc.h"

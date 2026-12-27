@@ -1,8 +1,7 @@
-#include "acpi.h"
+#include "../x64/acpi.h"
 #include "../include/moslib.h"
 #include "../drivers/hpet/hpet.h"
 #include "../include/printk.h"
-#include "apic_init.h"
 #include "../include/vmalloc.h"
 
 extern clockevent_t hpet_ce0;
@@ -15,10 +14,10 @@ void hpet_ce_set_next_event(clockevent_t *ce,uint64 target_ns);
 
 void hpet_init(void) {
     //hpet初始化
-    hpett_t *hpet_table = acpi_get_table(ACPI_SIG_HPET,0);
+    hpet_t *hpet_table = acpi_get_table(ACPI_SIG_HPET,0);
 
     // 1. 填充基地址，并获取 MMU 映射后的虚拟地址
-    hpet_dev.phys_base_addr = hpet_table->acpi_generic_adderss.address;
+    hpet_dev.phys_base_addr = hpet_table->acpi_generic_address.address;
     hpet_dev.hw_regs = io_remap(hpet_dev.phys_base_addr,4096);
 
     // 2. 读取全局能力寄存器并解析

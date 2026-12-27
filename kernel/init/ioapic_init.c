@@ -1,4 +1,4 @@
-#include "acpi.h"
+#include "../x64/acpi.h"
 #include "printk.h"
 #include "slub.h"
 #include "vmalloc.h"

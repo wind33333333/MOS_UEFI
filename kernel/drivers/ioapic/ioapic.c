@@ -1,8 +1,6 @@
 #include "ioapic.h"
-#include "acpi.h"
-#include "slub.h"
+#include "../x64/acpi.h"
 #include "printk.h"
-#include "vmalloc.h"
 
 /* 全局 IOAPIC 拓扑信息实例（由 ioapic_init 扫描 ACPI MADT 动态填充） */
 ioapic_info_t ioapic_info = {0};

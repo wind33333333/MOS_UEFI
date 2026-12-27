@@ -6,7 +6,6 @@
 #include "uefi_init.h"
 #include "alternative_init.h"
 #include "video_init.h"
-#include "apic_init.h"
 #include "../x64/cpu.h"
 #include "printk.h"
 #include "../x64/mtrr.h"
