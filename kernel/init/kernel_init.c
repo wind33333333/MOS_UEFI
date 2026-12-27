@@ -122,8 +122,8 @@ void kernel_init(void) {
     buddy_system_init();                                        //初始化伙伴系统
     vmalloc_init();                                             //初始化vmalloc
     video_mem_map();                                            //映射显存到虚拟地址空间
-
     ioapic_init();                                              //初始化ioapic
+
     hpet_init();                                                //hpet时钟和定时器初始化
     apic_time_init();                                           //apic时钟和定时器初始化
     timer_irq_init();                                           //定时器中断初始化
