@@ -4,21 +4,23 @@
 /* =========================================================================
  * 1. IOAPIC 重定向表项（Redirection Table Entry, RTE）类型与位域读写宏
  *
- * 彻底摒弃 C 结构体位域（避免编译器位序/对齐实现差异），统一采用纯 uint64
- * 表示 64 位 RTE，并通过显式位移与掩码宏完成全字段读写与构造。
+ * 彻底摒弃 C 结构体位域（避免不同编译器位序/对齐实现差异），统一采用纯 uint64
+ * 表示 64 位 RTE，并通过显式位移与掩码宏完成全字段编码、读取、原地修改与构造。
  *
- * Intel 82093AA IOAPIC 64 位 RTE 位布局：
- *   [7:0]   Vector          中断向量号（0x10 .. 0xFE，外部中断通常使用 0x20 .. 0xEF）
+ * Intel 82093AA IOAPIC 64 位 RTE 硬件位布局：
+ *   [7:0]   Vector          中断向量号（0x10 .. 0xFE，外部设备通常使用 0x20 .. 0xEF）
  *   [10:8]  Delivery Mode   投递模式（Fixed / Lowest Priority / SMI / NMI / INIT / ExtINT）
- *   [11]    Dest Mode       目标寻址模式（0 = 物理 APIC ID，1 = 逻辑目标）
+ *   [11]    Dest Mode       目标寻址模式（0 = 物理 APIC ID，1 = 逻辑目标掩码）
  *   [12]    Delivery Status 投递状态（只读：0 = Idle，1 = Send Pending）
  *   [13]    Pin Polarity    引脚极性（0 = 高电平有效，1 = 低电平有效）
  *   [14]    Remote IRR      远程 IRR 状态（只读，仅电平触发模式有效）
  *   [15]    Trigger Mode    触发方式（0 = 边沿触发 Edge，1 = 电平触发 Level）
- *   [16]    Interrupt Mask  屏蔽位（0 = 允许投递，1 = 屏蔽该引脚）
+ *   [16]    Interrupt Mask  屏蔽位（0 = 允许投递，1 = 屏蔽该引脚中断）
  *   [55:17] Reserved        保留位（必须置 0）
  *   [63:56] Destination     目标 CPU 的 8 位 Local APIC ID（或逻辑目标掩码）
  * ========================================================================= */
+
+typedef uint64 ioapic_rte_t;
 
 /* -------------------- 1.1 各字段位偏移（Shift）与原始位宽掩码 -------------------- */
 
@@ -158,7 +160,7 @@
                     IOAPIC_RTE_ENCODE_DEST(dest)))
 
 /* =========================================================================
- * 2. IOAPIC 内部寄存器索引与 MMIO 寄存器映射结构
+ * 2. IOAPIC 内部寄存器索引、常量与 MMIO 寄存器映射结构
  * ========================================================================= */
 
 /* IOAPIC 间接寻址内部寄存器偏移（写入 IOREGSEL） */
@@ -170,7 +172,7 @@
 /* 支持 MMIO 定向 EOI 寄存器（偏移 0x40）的最低 IOAPIC 硬件版本号 */
 #define IOAPIC_VER_EOI_MIN      0x20U
 
-/* MADT MPS INTI Flags（用于解析 ISO 极性与触发模式） */
+/* MADT MPS INTI Flags（用于按需解析 ISO 的极性与触发模式） */
 #define MADT_INTI_POLARITY_MASK 0x0003U /* Bit [1:0]: 00=默认, 01=高电平, 11=低电平 */
 #define MADT_INTI_POLARITY_HIGH 0x0001U
 #define MADT_INTI_POLARITY_LOW  0x0003U
@@ -189,8 +191,6 @@ typedef struct {
     volatile uint32 reg_eoi;       /* 偏移 0x40：EOIR     定向 EOI 寄存器（Ver >= 0x20） */
 } __attribute__((packed)) ioapic_hw_res_t;
 
-typedef uint64 ioapic_rte_t;
-
 /* 编译期硬件布局防线 */
 _Static_assert(sizeof(ioapic_rte_t) == 8U, "ioapic_rte_t must be 64-bit");
 _Static_assert(__builtin_offsetof(ioapic_hw_res_t, reg_sel) == 0x00U, "IOREGSEL offset mismatch");
@@ -198,59 +198,56 @@ _Static_assert(__builtin_offsetof(ioapic_hw_res_t, reg_win) == 0x10U, "IOWIN off
 _Static_assert(__builtin_offsetof(ioapic_hw_res_t, reg_eoi) == 0x40U, "EOIR offset mismatch");
 
 /* =========================================================================
- * 3. IOAPIC 软件设备描述符、ISA 中断覆盖表与全局拓扑结构
+ * 3. IOAPIC 软件设备描述符（尾部柔性数组）与极简全局拓扑结构
  * ========================================================================= */
 
 /**
- * @brief 单个 IOAPIC 硬件控制器软件描述符
+ * @brief 单个 IOAPIC 硬件控制器软件描述符（单次连续分配：设备头 + shadow_rtes[]）
+ *
+ * 内存布局：[ ioapic_device_t 头部 (32B) | shadow_rtes[0] | ... | shadow_rtes[max_intr_entries - 1] ]
+ * 优势：
+ *   - 天然适配多颗 IOAPIC 引脚数各不相同的硬件拓扑；
+ *   - 与设备头一次连续 kzalloc 分配，缓存局部性更优，且彻底消灭 shadow_rtes 空指针降级分支；
+ *   - 职责纯粹聚焦硬件寄存器控制与 S3 休眠镜像，引脚归属与生命周期由上层中断管理框架统一负责。
  */
 typedef struct ioapic_device_t {
     uint64           phys_addr;        /* MMIO 物理基地址（通常为 0xFEC00000 起） */
-    ioapic_hw_res_t *hw_res;           /* 经 ioremap 映射后的内核 MMIO 虚拟基址 */
-    uint32           lock;             /* 单控制器 SMP + IRQ 并发自旋锁（保护 reg_sel/reg_win 原子性） */
+    ioapic_hw_res_t *hw_res;           /* 经 io_remap 映射后的内核 MMIO 虚拟基址 */
+    uint32           lock;             /* 单控制器 SMP + IRQ 并发自旋锁（保护间接寄存器与镜像原子性） */
 
     uint8            id;               /* ACPI MADT 中声明的 IOAPIC 硬件 ID */
     uint8            version;          /* 硬件版本号（来自 IOAPIC_REG_VER[7:0]） */
-    uint16           max_intr_entries; /* 支持的最大中断引脚数（1 .. 256，防止 uint8 溢出） */
+    uint16           max_intr_entries; /* 支持的最大中断引脚数（1 .. 256，使用 uint16 防止 256 溢出） */
 
     uint32           gsi_base;         /* 本控制器负责的起始全局系统中断号（GSI Base） */
-    ioapic_rte_t    *shadow_rtes;      /* 内存镜像 RTE 数组（加速 Mask/Unmask，免去多余 MMIO 读） */
+
+    /**
+     * 纯硬件镜像 RTE 尾部柔性数组（必须位于结构体末尾）：
+     *   - 实际元素个数等于 max_intr_entries；
+     *   - 仅存合法 64 位硬件 RTE，用于 Mask/Unmask 单次 MMIO 写加速与 S3 休眠唤醒全量回刷。
+     */
+    ioapic_rte_t     shadow_rtes[];
 } ioapic_device_t;
 
 /**
- * @brief ACPI MADT Interrupt Source Override（ISA IRQ -> GSI 重定向记录）
+ * @brief 全局 IOAPIC 拓扑信息（极简纯芯片视图，ISO 路由改由 ACPI Pull 模式按需查询）
  */
 typedef struct {
-    uint8  irq_source; /* 传统 ISA IRQ 号（0 .. 15） */
-    uint32 gsi;        /* 映射后的目标全局系统中断号（GSI） */
-    uint16 flags;      /* ACPI MPS INTI 极性与触发模式标志 */
-} ioapic_iso_t;
-
-/**
- * @brief 全局 IOAPIC 拓扑信息（由 ioapic_init 扫描 ACPI MADT 动态构建）
- */
-typedef struct {
-    ioapic_device_t *devices;      /* 动态分配的 IOAPIC 控制器数组 */
-    uint32           ioapic_count; /* 系统探测到的 IOAPIC 总数 */
-    ioapic_iso_t    *isos;         /* 动态分配的 ISA 中断源覆盖数组 */
-    uint32           iso_count;    /* MADT 中记录的 ISO 条目总数 */
+    ioapic_device_t **devices;      /* 动态分配的 IOAPIC 设备指针数组（支持各芯片变长柔性数组） */
+    uint32            ioapic_count; /* 系统探测到的 IOAPIC 总数 */
 } ioapic_info_t;
 
 extern ioapic_info_t ioapic_info;
 
 /* =========================================================================
- * 4. 对外 API 声明
- * ========================================================================= */
-
-/* =========================================================================
- * 1. 底层无锁 MMIO 寄存器读写原语（调用方必须已持有 dev->lock 且关本地中断）
+ * 4. 底层无锁 MMIO 寄存器读写原语（调用方必须已持有 dev->lock 且关本地中断）
  * ========================================================================= */
 
 /**
  * @brief 读取 IOAPIC 内部 32 位寄存器（无锁版本）
  *
  * IOAPIC 采用“索引寄存器 IOREGSEL + 数据窗口 IOWIN”两步间接访问机制，
- * 必须在关中断自旋锁保护下连续执行，防止多核或中断嵌套冲掉 reg_sel 索引。
+ * 必须在关中断自旋锁保护下连续执行，防止多核并发或中断嵌套冲掉 reg_sel 索引。
  */
 static inline uint32 ioapic_read_unlocked(const ioapic_device_t *dev, uint8 index) {
     ioapic_hw_res_t *hw = dev->hw_res;
@@ -267,16 +264,20 @@ static inline void ioapic_write_unlocked(ioapic_device_t *dev, uint8 index, uint
     hw->reg_win = val;
 }
 
+/* =========================================================================
+ * 5. 对外 API 声明
+ * ========================================================================= */
 
-/** 扫描 ACPI MADT 构建全局 ioapic_info，禁用传统 8259A 并完成全部 IOAPIC 映射与清零屏蔽 */
+/** 扫描 ACPI MADT 构建全局 ioapic_info，单次连续分配设备与镜像数组并重置全部 IOAPIC */
 void ioapic_init(void);
 
+/** 依据 MADT PCAT_COMPAT 标志安全重映射并禁用传统双 8259A 与 8254 PIT */
 void _8259A_8254_disable(void);
 
 /** 纯硬件重置单个 IOAPIC（零内存分配/重映射）：将全部引脚写入安全屏蔽初始态 */
 void ioapic_reset_device(ioapic_device_t *dev);
 
-/** 深度休眠（S3）唤醒恢复单个 IOAPIC：将 shadow_rtes 全量回刷至断电复位后的硬件寄存器 */
+/** 深度休眠（S3）唤醒恢复单个 IOAPIC：将 shadow_rtes[] 全量回刷至断电复位后的硬件寄存器 */
 void ioapic_resume_device(ioapic_device_t *dev);
 
 /** 深度休眠（S3）全局唤醒恢复：重新禁用 8259A 并恢复全部 IOAPIC 的硬件重定向表 */
@@ -285,19 +286,19 @@ void ioapic_resume(void);
 /** 根据全局系统中断号（GSI）反查归属的 IOAPIC 控制器及局部引脚号 */
 ioapic_device_t *ioapic_find_by_gsi(uint32 gsi, uint8 *out_pin);
 
-/** 解析传统 ISA IRQ 对应的最终 GSI、极性与触发模式（自动应用 MADT ISO 覆盖规则） */
+/** 按需直查 ACPI MADT ISO，解析传统 ISA IRQ（如 ACPI SCI）对应的最终 GSI、极性与触发模式 */
 uint32 ioapic_isa_irq_to_gsi(uint8 isa_irq, uint8 *out_polarity, uint8 *out_trigger_mode);
 
-/** 读取指定 IOAPIC 引脚的当前 64 位硬件 RTE（含只读状态位） */
+/** 读取指定 IOAPIC 引脚的当前 64 位硬件 RTE（含实时只读状态位） */
 ioapic_rte_t ioapic_read_rte(ioapic_device_t *dev, uint8 pin);
 
-/** 原子安全写入指定 IOAPIC 引脚的 64 位 RTE（持锁先屏蔽再写高低 32 位，同步更新 shadow_rtes） */
+/** 原子安全写入指定 IOAPIC 引脚的 64 位 RTE（持锁先屏蔽再写高低 32 位，同步更新 shadow_rtes[]） */
 void ioapic_write_rte(ioapic_device_t *dev, uint8 pin, ioapic_rte_t rte);
 
-/** 屏蔽指定 IOAPIC 的单个引脚（优先走 shadow_rtes 单次 MMIO 写） */
+/** 屏蔽指定 IOAPIC 的单个引脚（直命中 shadow_rtes[] 单次 MMIO 写） */
 void ioapic_mask_pin(ioapic_device_t *dev, uint8 pin);
 
-/** 解除屏蔽指定 IOAPIC 的单个引脚（优先走 shadow_rtes 单次 MMIO 写） */
+/** 解除屏蔽指定 IOAPIC 的单个引脚（直命中 shadow_rtes[] 单次 MMIO 写） */
 void ioapic_unmask_pin(ioapic_device_t *dev, uint8 pin);
 
 /** 按全局 GSI 屏蔽中断 */

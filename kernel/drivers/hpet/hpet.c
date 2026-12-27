@@ -2,176 +2,349 @@
 #include "../mm/percpu.h"
 #include "../x64/cpu_registers.h"
 #include "../x64/cpu.h"
+#include "../../include/printk.h"
 
-// HPET设备
-hpet_device_t hpet_dev;
+/* HPET 全局设备实体指针（由 hpet_init 按柔性数组尺寸一次连续分配，无 HPET 时为 NULL） */
+hpet_device_t *hpet_dev = NULL;
 
-//hpet时钟
-clocksource_t hpet_cs;
+/* HPET 高精度时钟源对象（Clocksource） */
+clocksource_t hpet_cs = {0};
 
-//hpet定时器，hpet有多个定时器暂时先注册一个
-clockevent_t hpet_ce0;
+/* HPET 通道 0 广播定时器对象（Clockevent） */
+clockevent_t hpet_ce0 = {0};
 
+/* =========================================================================
+ * 1. 纯硬件重置与 S3 深度休眠唤醒恢复（零动态分配，可重复调用）
+ * ========================================================================= */
 
-// HPET 定时器配置位域宏
-#define HPET_TN_INT_ENB_CNF   (1ULL << 2) // Bit 2: 允许该通道触发中断
-#define HPET_TN_TYPE_CNF      (1ULL << 3) // Bit 3: 0 = One-Shot单次模式, 1 = 周期模式
+/**
+ * @brief 内部无锁辅助：按硬件能力计算单个通道的安全 One-Shot 初始配置字
+ */
+static inline uint64 hpet_calc_oneshot_cfg(const hpet_device_t *dev,
+                                           const hpet_timer_t  *timer,
+                                           uint64               orig_cfg) {
+    uint64 cfg = orig_cfg;
 
-// =========================================================================
-// 1. 初始化通道硬件，并将当前 CPU 加入广播叫早名单
-// =========================================================================
-void hpet_ce_init_hw(clockevent_t *ce) {
-    // 从 clockevent 抽象接口中取出物理设备实体
-    hpet_device_t *dev = (hpet_device_t *)ce->priv;
+    /* 强制 One-Shot 单次模式（清 Bit 3） */
+    cfg &= ~HPET_TN_TYPE_CNF;
 
-    // 拿到第 0 号通道的逻辑上下文 (其中包含了我们要的锁和 mask)
-    hpet_timer_t *timer = &dev->hpet_timers[0];
-    uint32 cpu_id = this_cpu_read(&percpu_cpu_desc.logical_id);
-
-    // 🌟 细粒度加锁：只锁住通道 0，绝不影响其它声卡/外设去抢通道 1 或通道 2
-    spin_lock(&timer->lock);
-
-    // 1. 软件状态：在花名册上打勾，告诉 0 号核发生中断时记得用 IPI 叫醒我
-    timer->bc_cpu_mask |= (1ULL << cpu_id);
-
-    // 2. 硬件状态：配置物理通道寄存器
-    uint64 cfg = dev->hw_regs->timers[0].config_cap;
-    cfg &= ~HPET_TN_TYPE_CNF;      // 清零 Bit 3，强制设为 One-Shot (单次绝对值模式)
-    cfg |= HPET_TN_INT_ENB_CNF;    // 置位 Bit 2，允许硬件通道放行物理中断脉冲
-    dev->hw_regs->timers[0].config_cap = cfg;
-
-    spin_unlock(&timer->lock);
-}
-
-// =========================================================================
-// 2. 停止当前 CPU 的广播服务；若无人使用则物理停表节电
-// =========================================================================
-void hpet_ce_stop_hw(clockevent_t *ce) {
-    hpet_device_t *dev = (hpet_device_t *)ce->priv;
-    hpet_timer_t *timer = &dev->hpet_timers[0];
-    uint32 cpu_id = this_cpu_read(&percpu_cpu_desc.logical_id);
-
-    spin_lock(&timer->lock);
-
-    // 1. 软件状态：在花名册上划掉名字，我切走(或关机)了，别再发 IPI 烦我
-    timer->bc_cpu_mask &= ~(1ULL << cpu_id);
-
-    // 2. 硬件状态：如果全系统 64 个核都没有人挂在 HPET 闹钟上了
-    //    彻底关闭物理通道 0 的中断开关，防止产生幽灵中断，并节省总线带宽
-    if (timer->bc_cpu_mask == 0) {
-        dev->hw_regs->timers[0].config_cap &= ~HPET_TN_INT_ENB_CNF;
-        // 重置影子缓存，标记为“空仓”状态
-        timer->programmed_ns = 0xFFFFFFFFFFFFFFFFULL;
+    /* 按通道触发模式设置 Bit 1（默认边沿触发；若标记电平触发则置 1） */
+    if (timer->is_level_triggered == TRUE) {
+        cfg |= HPET_TN_INT_TYPE_LEVEL;
+    } else {
+        cfg &= ~HPET_TN_INT_TYPE_LEVEL;
     }
 
-    spin_unlock(&timer->lock);
+    /* 若主计数器或该通道仅支持 32 位，强制置位 32 位兼容模式，防止高 32 位残留干扰 */
+    if (dev->supports_64bit == FALSE || timer->supports_64bit == FALSE) {
+        cfg |= HPET_TN_32MODE_CNF;
+    } else {
+        cfg &= ~HPET_TN_32MODE_CNF;
+    }
+
+    return cfg;
 }
 
+/**
+ * @brief 纯硬件重置并启动 HPET（零动态分配，开机初始化与 S3 唤醒均可复用）
+ *
+ * 严格遵循 Intel HPET 规范启动顺序：
+ *   1) 先停止全局主计数器（ENABLE_CNF = 0），防止修改期间发生误触发；
+ *   2) 遍历所有通道关闭遗留中断使能（清除 UEFI/旧固件可能残留的定时通道）；
+ *   3) 对 general_int_status 执行 Write-1-to-Clear，清空所有历史挂起中断标志；
+ *   4) 将主计数器清零并重新使能全局计数（ENABLE_CNF = 1）。
+ *
+ * @param dev 已完成柔性数组分配且 hw_regs 有效的 HPET 设备实体
+ */
+void hpet_hw_reset(hpet_device_t *dev) {
+    if (dev == NULL || dev->hw_regs == NULL) {
+        return;
+    }
 
-// =========================================================================
-// HPET 定时器编程引擎：融合无锁快筛、绝对时间数学推导与防死锁回读
-// =========================================================================
+    uint64 irq_flags;
+    spin_lock_irqsave(&dev->lock, &irq_flags);
+
+    /* 1. 暂停主计数器（同时清零 Legacy Replacement 位，避免干扰标准路由） */
+    dev->hw_regs->general_config = 0ULL;
+
+    /* 2. 遍历所有物理通道：关闭遗留中断使能、重置为安全 One-Shot 态并清空软件影子缓存 */
+    for (uint8 i = 0U; i < dev->num_timers; i++) {
+        hpet_timer_t *timer = &dev->timers[i];
+        uint64        cfg   = dev->hw_regs->timers[i].config_cap;
+
+        cfg &= ~(HPET_TN_INT_ENB_CNF | HPET_TN_TYPE_CNF | HPET_TN_FSB_EN_CNF);
+        cfg = hpet_calc_oneshot_cfg(dev, timer, cfg);
+
+        timer->programmed_ns = HPET_PROGRAMMED_NS_NONE;
+        timer->is_enabled    = FALSE;
+        dev->hw_regs->timers[i].config_cap = cfg;
+    }
+
+    /* 3. Write-1-to-Clear 清空所有通道可能遗留的电平中断挂起位 */
+    uint64 clear_mask = (dev->num_timers >= 64U) ? ~0ULL : ((1ULL << dev->num_timers) - 1ULL);
+    dev->hw_regs->general_int_status = clear_mask;
+
+    /* 4. 归零主计数器并正式启动全局计数 */
+    dev->hw_regs->main_counter   = 0ULL;
+    dev->hw_regs->general_config = HPET_CFG_ENABLE;
+
+    spin_unlock_irqrestore(&dev->lock, irq_flags);
+}
+
+/**
+ * @brief 深度休眠（S3）唤醒恢复入口（零动态分配）
+ *
+ * S3 断电唤醒后 HPET 主计数器与各通道配置寄存器均已复位，本函数负责：
+ *   1) 调用 hpet_hw_reset() 重启主计数器并清理硬件脏状态；
+ *   2) 对休眠前仍有 CPU 订阅广播的通道，恢复其硬件中断使能（后续中断路由完善后
+ *      在此同步恢复 FSB/MSI 或 IOAPIC GSI 路由配置）。
+ */
+void hpet_resume(void) {
+    if (hpet_dev == NULL || hpet_dev->hw_regs == NULL) {
+        return;
+    }
+
+    hpet_hw_reset(hpet_dev);
+
+    for (uint8 i = 0U; i < hpet_dev->num_timers; i++) {
+        hpet_timer_t *timer = &hpet_dev->timers[i];
+        uint64 irq_flags;
+
+        spin_lock_irqsave(&timer->lock, &irq_flags);
+        if (timer->bc_cpu_count > 0U) {
+            uint64 cfg = hpet_dev->hw_regs->timers[i].config_cap;
+            cfg = hpet_calc_oneshot_cfg(hpet_dev, timer, cfg);
+            /* TODO: 待中断子系统完善后，在此恢复该通道的 FSB/MSI 或 IOAPIC GSI 路由 */
+            cfg |= HPET_TN_INT_ENB_CNF;
+            hpet_dev->hw_regs->timers[i].config_cap = cfg;
+            timer->is_enabled = TRUE;
+        }
+        spin_unlock_irqrestore(&timer->lock, irq_flags);
+    }
+
+    PR_INFO("[HPET] Resumed main counter & %d timer channel(s).\n", (int32)hpet_dev->num_timers);
+}
+
+/* =========================================================================
+ * 2. Clocksource 读接口
+ * ========================================================================= */
+
+/**
+ * @brief 读取 HPET 主计数器当前硬件刻度
+ *
+ * 若硬件主计数器为 32 位，显式屏蔽高 32 位确保返回值与 clocksource.mask 严格一致。
+ */
+uint64 hpet_cs_read(clocksource_t *cs) {
+    const hpet_device_t *dev = (const hpet_device_t *)cs->priv;
+    uint64 cnt = dev->hw_regs->main_counter;
+    return (dev->supports_64bit == TRUE) ? cnt : (cnt & 0xFFFFFFFFULL);
+}
+
+/* =========================================================================
+ * 3. Clockevent 通道生命周期管理（支持任意通道与 >64 核动态广播位图）
+ * ========================================================================= */
+
+/**
+ * @brief 初始化指定 HPET 通道硬件，并将当前 CPU 加入广播叫早名单
+ *
+ * 注意：ce->priv 直接指向对应的 hpet_timer_t 实例，彻底解除 timers[0] 硬编码；
+ *       全路径使用 spin_lock_irqsave，杜绝持锁期间被同核 HPET 中断重入引发自死锁。
+ */
+void hpet_ce_init_hw(clockevent_t *ce) {
+    hpet_timer_t *timer = (hpet_timer_t *)ce->priv;
+    if (timer == NULL || timer->dev == NULL || timer->dev->hw_regs == NULL) {
+        return;
+    }
+
+    hpet_device_t *dev    = timer->dev;
+    uint32         cpu_id = this_cpu_read(&percpu_cpu_desc.logical_id);
+    uint32         word   = cpu_id >> 6;
+    uint64         bit    = 1ULL << (cpu_id & 63U);
+    uint64         irq_flags;
+
+    spin_lock_irqsave(&timer->lock, &irq_flags);
+
+    /* 1. 登记当前 CPU 到动态广播位图（仅当位从 0 -> 1 跳变时递增计数） */
+    if (timer->bc_cpu_mask != NULL && word < timer->bc_mask_words) {
+        if ((timer->bc_cpu_mask[word] & bit) == 0ULL) {
+            timer->bc_cpu_mask[word] |= bit;
+            timer->bc_cpu_count++;
+        }
+    }
+
+    /* 2. 配置该物理通道寄存器：设为 One-Shot 模式并放行中断使能 */
+    uint64 cfg = dev->hw_regs->timers[timer->id].config_cap;
+    cfg = hpet_calc_oneshot_cfg(dev, timer, cfg);
+    /* TODO: 待中断子系统完善后，在此配置 FSB/MSI（优先）或 IOAPIC 高位 GSI 路由 */
+    cfg |= HPET_TN_INT_ENB_CNF;
+    dev->hw_regs->timers[timer->id].config_cap = cfg;
+    timer->is_enabled = TRUE;
+
+    spin_unlock_irqrestore(&timer->lock, irq_flags);
+}
+
+/**
+ * @brief 将当前 CPU 移出通道广播名单；若全系统已无人订阅则物理停表节电
+ */
+void hpet_ce_stop_hw(clockevent_t *ce) {
+    hpet_timer_t *timer = (hpet_timer_t *)ce->priv;
+    if (timer == NULL || timer->dev == NULL || timer->dev->hw_regs == NULL) {
+        return;
+    }
+
+    hpet_device_t *dev    = timer->dev;
+    uint32         cpu_id = this_cpu_read(&percpu_cpu_desc.logical_id);
+    uint32         word   = cpu_id >> 6;
+    uint64         bit    = 1ULL << (cpu_id & 63U);
+    uint64         irq_flags;
+
+    spin_lock_irqsave(&timer->lock, &irq_flags);
+
+    /* 1. 从动态广播位图划掉当前 CPU（仅当位从 1 -> 0 跳变时递减计数） */
+    if (timer->bc_cpu_mask != NULL && word < timer->bc_mask_words) {
+        if ((timer->bc_cpu_mask[word] & bit) != 0ULL) {
+            timer->bc_cpu_mask[word] &= ~bit;
+            if (timer->bc_cpu_count > 0U) {
+                timer->bc_cpu_count--;
+            }
+        }
+    }
+
+    /* 2. O(1) 判定是否所有 CPU 均已退出：无订阅者时彻底关断该通道中断并重置空仓哨兵 */
+    if (timer->bc_cpu_count == 0U) {
+        dev->hw_regs->timers[timer->id].config_cap &= ~HPET_TN_INT_ENB_CNF;
+        timer->is_enabled    = FALSE;
+        timer->programmed_ns = HPET_PROGRAMMED_NS_NONE;
+    }
+
+    spin_unlock_irqrestore(&timer->lock, irq_flags);
+}
+
+/* =========================================================================
+ * 4. HPET 定时器编程引擎：无锁快筛 + 同/异构分流 + 32/64 位回读防漏触发
+ * ========================================================================= */
+
+/**
+ * @brief 编程 HPET 通道的下一次绝对到期时间（单位：纳秒）
+ *
+ * 三道防线：
+ *   1) 无锁快筛：若 target_ns 晚于或等于当前已装填的最早时间，直接返回，零锁竞争、零 MMIO；
+ *   2) 同构/异构分流：主时钟源为 HPET 时纯数学直推目标 tick（免读主计数器）；
+ *      为 TSC 等异构时钟源时按相对延迟加当前主计数器刻度；
+ *   3) 回读补枪（同时兼容 64 位与 32 位比较器回绕）：写完比较器立刻回读主计数器，
+ *      若期间被 NMI/SMI 打断导致已错过或距离不足 min_ticks，立即向后补推 min_ticks 触发中断。
+ */
 void hpet_ce_set_next_event(clockevent_t *ce, uint64 target_ns) {
-    hpet_device_t *dev = ce->priv;
-    hpet_hw_regs_t *hw_regs = dev->hw_regs;
-    hpet_timer_t *timer = &dev->hpet_timers[0];
+    hpet_timer_t *timer = (hpet_timer_t *)ce->priv;
+    if (timer == NULL || timer->dev == NULL || timer->dev->hw_regs == NULL) {
+        return;
+    }
 
-    // =====================================================================
-    // 🌟 第一道防线：无锁极速过滤 (Lockless Fast-Path)
-    // 保护南桥慢速总线：如果我设定的目标时间比全局缓存的最早时间还要晚，
-    // 说明别人已经把闹钟设得比我还早，硬件一定会在我需要之前醒来。
-    // 直接返回，坚决不碰锁，不写 MMIO！
-    // =====================================================================
+    hpet_device_t  *dev     = timer->dev;
+    hpet_hw_regs_t *hw_regs = dev->hw_regs;
+
+    /* 第一道防线：无锁极速过滤（注意初始化必须将 programmed_ns 置为 HPET_PROGRAMMED_NS_NONE） */
     if (target_ns >= *(volatile uint64 *)&timer->programmed_ns) {
         return;
     }
 
-    // 只有我抢到了“全系统第一名”，才加锁操作硬件
-    spin_lock(&timer->lock);
+    uint64 irq_flags;
+    spin_lock_irqsave(&timer->lock, &irq_flags);
 
-    // Double-Check，防止抢锁期间被其它 CPU 捷足先登
+    /* Double-Check：防止抢锁窗口内已被其他 CPU 装填了更早的到期时间 */
     if (target_ns < timer->programmed_ns) {
-        // 1. 宣示主权，更新影子缓存
-        timer->programmed_ns = target_ns;
-
-        uint64 target_cycles;
-        // 设定最小防漏步进 (约 5 微秒对应的硬件 tick 数)
-        // 因为南桥 MMIO 读写极慢，从算完到写进比较器可能耗费几微秒
+        /* 计算最小防漏步进（约 5 us 对应的 tick 数），并设安全下限防截断为 0 */
         uint64 min_ticks = ce->freq_hz / 200000ULL;
+        if (min_ticks < HPET_MIN_TICKS_FLOOR) {
+            min_ticks = HPET_MIN_TICKS_FLOOR;
+        }
 
-        // =====================================================================
-        // 🌟 第二道防线：架构级同构/异构分流 (Architecture Fallback)
-        // =====================================================================
+        uint64 target_cycles = 0ULL;
+
+        /* 第二道防线：同构/异构时钟源分流 */
         if (time_ns_to_cycles(target_ns, CLOCKSOURCE_ID_HPET, &target_cycles)) {
-            // [A. 同构路线]
-            // 系统当前正好用 HPET 做时钟源！
-            // 完美！核心层通过纯数学魔法直接算出了 HPET 的绝对目标比较刻度。
-            // 零耗时，且完全不需要去读沉重的 MMIO 主计数器。
+            /* [A. 同构路线] 系统当前时钟源即为 HPET，纯数学直接算出绝对目标刻度 */
         } else {
-            // [B. 异构降级路线]
-            // 系统当前在用 TSC 等其它时钟源。数学推导失效。
-            // 只能用上层传进来的 now_ns 快照，降维成相对时间（差值）。
-            uint64 now_ns = get_uptime_ns();
+            /* [B. 异构降级路线] 当前时钟源为 TSC 等，换算相对延迟后叠加主计数器 */
+            uint64 now_ns   = get_uptime_ns();
             uint64 delay_ns = (target_ns > now_ns) ? (target_ns - now_ns) : 1000ULL;
 
-            // 相对差值 (ns) 转 相对差值 (ticks)
             uint64 delay_cycles = (uint64)(((__uint128_t)delay_ns * ce->ns_to_dev_mult
                                             + ce->ns_to_dev_mask) >> ce->ns_to_dev_shift);
-
-            // 被迫承受一次读取 MMIO 的巨大延迟
+            if (delay_cycles < min_ticks) {
+                delay_cycles = min_ticks;
+            }
             target_cycles = hw_regs->main_counter + delay_cycles;
         }
 
-        // 2. 轰入比较器寄存器
-        hw_regs->timers[0].comparator = target_cycles;
+        /* 第三道防线：按 64 位或 32 位模式写入比较器并执行回读防死锁补枪 */
+        boolean use_64bit = (dev->supports_64bit == TRUE && timer->supports_64bit == TRUE)
+                          ? TRUE : FALSE;
 
-        // =====================================================================
-        // 🌟 第三道防线：防死锁与漏触发回读保护 (Deadlock Watchdog)
-        // 这是对付 HPET 的终极杀招！因为 HPET 硬件是严格的 '==' 触发，如果刚刚在
-        // 抢锁、算数学公式或者写 MMIO 时，恰好被一波 NMI/SMI 中断偷袭，导致我们
-        // 刚把 target_cycles 写进比较器，主计数器就已经越过了这个值...
-        // 那么闹钟必须等 4 万年溢出才会响，系统彻底死锁！
-        // =====================================================================
-        uint64 now_cnt = hw_regs->main_counter; // 刚写完立刻回读主计数器！
+        if (use_64bit == TRUE) {
+            hw_regs->timers[timer->id].comparator = target_cycles;
+            uint64 now_cnt = hw_regs->main_counter;
 
-        // 如果 (目标 - 现实) 小于最小安全步进 (负数代表已经错过，正数代表离得太近)
-        if ((int64)(target_cycles - now_cnt) < (int64)min_ticks) {
-            // 哎呀，由于被打断或者目标太近，已经来不及了！
-            // 强制将比较器设在当前时间点再往后推 5 微秒，让硬件立马“补”一枪中断！
-            hw_regs->timers[0].comparator = now_cnt + min_ticks;
+            if ((int64)(target_cycles - now_cnt) < (int64)min_ticks) {
+                hw_regs->timers[timer->id].comparator = now_cnt + min_ticks;
+            }
+        } else {
+            /* 32 位主计数器或 32 位比较器模式：严格用 32 位有符号差值处理回绕 */
+            uint32 target32 = (uint32)target_cycles;
+            hw_regs->timers[timer->id].comparator = (uint64)target32;
+            uint32 now32 = (uint32)hw_regs->main_counter;
+
+            if ((int32)(target32 - now32) < (int32)min_ticks) {
+                hw_regs->timers[timer->id].comparator = (uint64)(uint32)(now32 + (uint32)min_ticks);
+            }
         }
+
+        /* 刷新影子缓存，标记当前硬件已装填的最早到期时间 */
+        timer->programmed_ns = target_ns;
     }
 
-    spin_unlock(&timer->lock);
+    spin_unlock_irqrestore(&timer->lock, irq_flags);
 }
 
+/* =========================================================================
+ * 5. HPET 通道硬件中断服务例程 (ISR)
+ * ========================================================================= */
 
-uint64 hpet_cs_read(clocksource_t *cs) {
-    hpet_device_t *dev = cs->priv;
-    return dev->hw_regs->main_counter;
-}
-
-// =========================================================================
-// HPET 硬件中断处理函数 (ISR)
-// =========================================================================
-int32 hpet_interrupt_handler(cpu_registers_t *regs,void *dev_id) {
+/**
+ * @brief HPET 定时器通道中断处理函数
+ *
+ * @param regs   中断现场寄存器上下文
+ * @param dev_id 注册中断时绑定的通道指针（hpet_timer_t *）
+ * @return int32 处理成功返回 0，非本通道触发返回 -1
+ */
+int32 hpet_interrupt_handler(cpu_registers_t *regs, void *dev_id) {
     (void)regs;
-    hpet_device_t *dev = dev_id;
-    hpet_timer_t *timer = &dev->hpet_timers[0];
+    hpet_timer_t *timer = (hpet_timer_t *)dev_id;
+    if (timer == NULL || timer->dev == NULL || timer->dev->hw_regs == NULL) {
+        return -1;
+    }
 
-    // 1. 清除硬件的中断挂起标志位 (ACK IRQ)
-    // ...
+    hpet_hw_regs_t *hw_regs  = timer->dev->hw_regs;
+    uint64          stat_bit = 1ULL << timer->id;
 
-    spin_lock(&timer->lock);
+    /* 1. 电平触发模式下必须核查并 W1C 清除 general_int_status 挂起位，防止中断风暴 */
+    if (timer->is_level_triggered == TRUE) {
+        if ((hw_regs->general_int_status & stat_bit) == 0ULL) {
+            return -1; /* 共享电平线上非本通道触发 */
+        }
+        hw_regs->general_int_status = stat_bit;
+    }
 
-    // 🌟 写入时机三：闹钟已经响了，历史使命完成！
-    // 必须立刻将影子缓存重置为“无穷大”，给下一个新闹钟让路！
-    timer->programmed_ns = 0xFFFFFFFFFFFFFFFFULL;
+    /* 2. 持关中断自旋锁重置影子缓存为“空仓”，放行后续新闹钟编程 */
+    uint64 irq_flags;
+    spin_lock_irqsave(&timer->lock, &irq_flags);
+    timer->programmed_ns = HPET_PROGRAMMED_NS_NONE;
+    spin_unlock_irqrestore(&timer->lock, irq_flags);
 
-    spin_unlock(&timer->lock);
+    /* 3. 派发上层 time_core 或外设注册的回调 */
+    if (timer->isr_callback != NULL) {
+        timer->isr_callback(timer->callback_ctx);
+    }
 
-    // 2. 通知操作系统的 time_core 去处理唤醒任务并设置下一个新闹钟
-    // 此时 time_core 会再次调用 hpet_ce_set_next_event。
-    // 因为 programmed_ns 已经是无穷大了，新闹钟绝对能成功写入 MMIO！
     return 0;
 }
