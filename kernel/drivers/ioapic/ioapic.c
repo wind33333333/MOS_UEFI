@@ -2,6 +2,7 @@
 #include "acpi.h"
 #include "slub.h"
 #include "printk.h"
+#include "vmalloc.h"
 
 /* 全局 IOAPIC 拓扑信息实例（由 ioapic_init 扫描 ACPI MADT 动态填充） */
 ioapic_info_t ioapic_info = {0};
@@ -373,7 +374,7 @@ int32 ioapic_route_gsi(uint32 gsi, ioapic_rte_t rte) {
  */
 static boolean ioapic_setup_device(ioapic_device_t *dev) {
     /* 1. 通过 vmalloc/ioremap 映射 4 KB 非缓存 MMIO 寄存器页 */
-    dev->hw_res = (ioapic_hw_res_t *)ioremap(dev->phys_addr, 4096ULL);
+    dev->hw_res = (ioapic_hw_res_t *)io_remap(dev->phys_addr, 4096ULL);
     if (dev->hw_res == NULL) {
         PR_ERROR("[IOAPIC] ioremap failed for IOAPIC id=%d pa=%#lx\n",
                  (int32)dev->id, dev->phys_addr);
@@ -435,7 +436,7 @@ static boolean ioapic_setup_device(ioapic_device_t *dev) {
  * @brief 初始化 IOAPIC 子系统
  *
  * 执行流程：
- *   1) 读取 ACPI MADT 主表，按 PCAT_COMPAT 标志安全重映射并禁用传统 8259A；
+ *   1) 读取 ACPI MADT 主表，按 PCAT_COMPAT 标志安全重映射并禁用传统 8259A和8254；
  *   2) Pass 1 统计 MADT 中的 IOAPIC 控制器总数与 ISA ISO 重定向条目总数；
  *   3) 通过 kzalloc 精确分配 ioapic_info.devices 与 ioapic_info.isos 数组；
  *   4) Pass 2 填充 ISO 覆盖表与各 IOAPIC 描述符，依次完成 ioremap 与全引脚清零屏蔽。
