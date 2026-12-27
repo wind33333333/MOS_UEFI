@@ -359,7 +359,7 @@ static boolean acpi_parse_srat(void) {
     PR_INFO("[ACPI] SRAT parsing complete. Possible Nodes: %d, Online Nodes: %d.\n",
             numa_info.nr_possible_nodes, numa_info.nr_online_nodes);
     for (uint32 lnid = 0U; lnid < numa_info.nr_possible_nodes; lnid++) {
-        PR_INFO("  [NUMA] LNID %d <-> PNID %d (%s)\n",
+        PR_INFO("[NUMA] LNID %d <-> PNID %d (%s)\n",
                 lnid,
                 numa_info.pnid_table[lnid],
                 numa_node_online(lnid) ? "ONLINE" : "OFFLINE");
@@ -442,7 +442,7 @@ static void acpi_parse_slit(void) {
     /* 紧凑矩阵逐行打印最终生效的逻辑距离表 */
     PR_INFO("[ACPI] SLIT matrix loaded and sanitized (%dx%d):\n", nr_nodes, nr_nodes);
     for (uint32 log_i = 0U; log_i < nr_nodes; log_i++) {
-        PR_INFO("  [SLIT] LNode %d:", log_i);
+        PR_INFO("[SLIT] LNode %d:", log_i);
         for (uint32 log_j = 0U; log_j < nr_nodes; log_j++) {
             uint8 d = numa_info.numa_distance[(uint64)log_i * (uint64)nr_nodes + (uint64)log_j];
             color_printk(CYAN,BLACK,""" %d", (uint32)d);

@@ -20,7 +20,7 @@
  * @param dev 已填充 phys_addr / id / gsi_base 的 IOAPIC 描述符
  * @return boolean 资源就绪返回 TRUE，MMIO 映射失败返回 FALSE
  */
-static boolean ioapic_alloc_device_res(ioapic_device_t *dev) {
+static inline boolean ioapic_alloc_device_res(ioapic_device_t *dev) {
     if (dev == NULL) {
         return FALSE;
     }

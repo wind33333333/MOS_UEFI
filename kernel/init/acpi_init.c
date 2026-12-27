@@ -99,17 +99,17 @@ void acpi_init(void) {
         acpi_sig_to_str(table->signature, sig_str);
 
         if (table->length < sizeof(acpi_header_t)) {
-            PR_WARN("  [ACPI] Table %s at pa=%#lx has corrupted length (%d B), skipping.\n",
+            PR_WARN("[ACPI] Table %s at pa=%#lx has corrupted length (%d B), skipping.\n",
                     sig_str, table_phys, table->length);
             continue;
         }
 
         boolean csum_ok = acpi_verify_checksum(table, table->length);
         if (!csum_ok) {
-            PR_WARN("  [ACPI] Table %s | pa=%#lx | len=%d B | rev=%d | checksum=BAD\n",
+            PR_WARN("[ACPI] Table %s | pa=%#lx | len=%d B | rev=%d | checksum=BAD\n",
                     sig_str, table_phys, table->length, (uint32)table->revision);
         } else {
-            PR_INFO("  [ACPI] Table %s | pa=%#lx | len=%d B | rev=%d | checksum=OK\n",
+            PR_INFO("[ACPI] Table %s | pa=%#lx | len=%d B | rev=%d | checksum=OK\n",
                     sig_str, table_phys, table->length, (uint32)table->revision);
         }
     }
