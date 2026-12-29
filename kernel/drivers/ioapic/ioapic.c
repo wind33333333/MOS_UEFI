@@ -1,11 +1,25 @@
 #include "ioapic.h"
 #include "../x64/acpi.h"
 #include "printk.h"
+#include "slub.h"
+#include "vmalloc.h"
 
-/* 全局 IOAPIC 拓扑信息实例（仅保留 devices 指针数组与 ioapic_count） */
-ioapic_info_t ioapic_info = {0};
 
-/* MADT 主表标志位：Bit 0 为 1 表示主板存在传统双 8259A PIC */
+/**
+ * @file ioapic.c
+ * @brief x86-64 I/O APIC 硬件控制与标准 platform_driver 实现
+ *
+ * 职责：
+ *   1. 安全重映射并屏蔽传统双 8259A PIC 及 8254 PIT；
+ *   2. 提供 SMP + IRQ 并发安全的 64 位 RTE 读写、单引脚 Mask/Unmask 与定向 EOI；
+ *   3. 经 g_irqchip_class 功能类链表动态反查任意全局 GSI 归属控制器（彻底告别静态全局数组）；
+ *   4. 实现标准 platform_driver_t（probe / remove / suspend / resume / shutdown）。
+ */
+
+/* 引用 device_core_init.c 中注册的中断控制器功能类 */
+extern device_class_t g_irqchip_class;
+
+/* MADT 主表标志位 Bit 0：为 1 表示主板存在传统双 8259A PIC，必须先重映射再屏蔽 */
 #define MADT_FLAG_PCAT_COMPAT 0x01U
 
 /* =========================================================================
@@ -13,14 +27,12 @@ ioapic_info_t ioapic_info = {0};
  * ========================================================================= */
 
 /**
- * @brief 禁用传统双 8259A 中断控制器与 8254 PIT 定时器
+ * @brief 按 MADT PCAT_COMPAT 标志安全重映射并屏蔽传统双 8259A，同时静默 8254 PIT
  *
- * 加固策略：
- *   1) 仅当 ACPI MADT 声明 PCAT_COMPAT (flags & 0x01) 时才访问 8259A 端口，
- *      避免在无 8259A 的现代纯 UEFI 主板或精简硬件虚拟机上踩空；
- *   2) 屏蔽前先执行标准 ICW1~ICW4 初始化序列，将主/从 8259A 向量基址重映射到
- *      0x20 / 0x28（远离 x86-64 0x00..0x1F CPU 异常区），同时清空芯片挂起状态，
- *      再写入 0xFF 全屏蔽，彻底杜绝开中断瞬间在途 Spurious IRQ7 冒充异常 0x0F。
+ * 为什么要先 ICW1~ICW4 重映射再写 0xFF 屏蔽？
+ *   - 上电默认 8259A 主片中断向量落在 0x08..0x0F，与 x86-64 CPU 异常（如 #DF=0x08）冲突；
+ *   - 即使随后写入 0xFF 屏蔽，在途的 Spurious IRQ7 仍可能触发 0x0F 伪异常；
+ *   - 先将其重映射至 0x20/0x28 远离异常区并清空内部状态，再全屏蔽，可彻底消除隐患。
  */
 void _8259A_8254_disable(void) {
     const madt_t *madt = (const madt_t *)acpi_get_table(ACPI_SIG_APIC, 0U);
@@ -30,15 +42,15 @@ void _8259A_8254_disable(void) {
         return;
     }
 
-    /* 1. ICW1：启动级联初始化序列，声明后续将发送 ICW4 */
+    /* 1. ICW1：启动级联初始化序列，并声明需要 ICW4 */
     asm_io_out8(0x20, 0x11);
     asm_io_out8(0xA0, 0x11);
 
-    /* 2. ICW2：重映射主片向量基址至 0x20，从片至 0x28（避开 0x00..0x1F CPU 异常向量） */
+    /* 2. ICW2：将主片重映射至 0x20，从片重映射至 0x28（彻底避开 0x00..0x1F 异常向量） */
     asm_io_out8(0x21, 0x20);
     asm_io_out8(0xA1, 0x28);
 
-    /* 3. ICW3：主片 IRQ2 连接从片（0x04），从片级联标识为 2（0x02） */
+    /* 3. ICW3：主片 IRQ2 接从片（0x04），从片级联标识号为 2（0x02） */
     asm_io_out8(0x21, 0x04);
     asm_io_out8(0xA1, 0x02);
 
@@ -46,22 +58,14 @@ void _8259A_8254_disable(void) {
     asm_io_out8(0x21, 0x01);
     asm_io_out8(0xA1, 0x01);
 
-    /* 5. OCW1：写入全 1 屏蔽字，彻底关闭主/从 8259A 全部 16 路传统 IRQ */
+    /* 5. OCW1：写入全 1 屏蔽字，彻底关闭主/从 8259A 全部 16 路传统中断 */
     asm_io_out8(0x21, 0xFF);
     asm_io_out8(0xA1, 0xFF);
 
-    /* 6. 顺手静默传统 8254 PIT 三个计数器通道，避免旧固件遗留周期脉冲 */
-    asm_io_out8(0x43, 0x30); /* 通道 0：单次中断模式，清零计数值 */
-    asm_io_out8(0x40, 0x00);
-    asm_io_out8(0x40, 0x00);
-
-    asm_io_out8(0x43, 0x70); /* 通道 1 */
-    asm_io_out8(0x41, 0x00);
-    asm_io_out8(0x41, 0x00);
-
-    asm_io_out8(0x43, 0xB0); /* 通道 2 */
-    asm_io_out8(0x42, 0x00);
-    asm_io_out8(0x42, 0x00);
+    /* 6. 静默传统 8254 PIT 三个计数器通道（置为单次模式并清零计数值） */
+    asm_io_out8(0x43, 0x30); asm_io_out8(0x40, 0x00); asm_io_out8(0x40, 0x00);
+    asm_io_out8(0x43, 0x70); asm_io_out8(0x41, 0x00); asm_io_out8(0x41, 0x00);
+    asm_io_out8(0x43, 0xB0); asm_io_out8(0x42, 0x00); asm_io_out8(0x42, 0x00);
 
     PR_INFO("[IOAPIC] Legacy dual-8259A remapped (0x20/0x28) & masked, 8254 PIT silenced.\n");
 }
@@ -71,11 +75,11 @@ void _8259A_8254_disable(void) {
  * ========================================================================= */
 
 /**
- * @brief 内部无锁辅助：直接经柔性数组 shadow_rtes[] 单次 MMIO 写切换引脚 Mask 位
+ * @brief 内部无锁辅助：经尾部柔性数组 shadow_rtes[] 单次 MMIO 写切换引脚 Mask 位
  *
- * 由于 shadow_rtes[] 内嵌于 ioapic_device_t 尾部，必为有效内存，无需空指针检查，
- * 且直接修改内存镜像后单次写入低 32 位，省去一次高开销的 MMIO 读-改-写往返。
- * 调用方必须已持有 dev->lock 且已校验 dev / hw_res / pin 合法性。
+ * 优势：由于 shadow_rtes[] 始终与硬件低 32 位保持同步，只需在内存中改写 Mask 位
+ *       并单次写回 IOWIN，省去一次缓慢的非缓存 MMIO 读取往返。
+ * 前提：调用方必须已持有 dev->lock 且已校验 dev / hw_res / pin 合法性。
  */
 static inline void ioapic_set_pin_mask_unlocked(ioapic_device_t *dev, uint8 pin, uint8 masked) {
     uint8 low_idx = (uint8)(IOAPIC_REG_REDTBL_BASE + ((uint32)pin * 2U));
@@ -85,14 +89,7 @@ static inline void ioapic_set_pin_mask_unlocked(ioapic_device_t *dev, uint8 pin,
 }
 
 /**
- * @brief 读取指定 IOAPIC 引脚的当前 64 位硬件 RTE
- *
- * 直接从硬件寄存器读取（包含实时 Delivery Status 与 Remote IRR 只读位），
- * 在单控制器关中断自旋锁保护下连续读出低 32 位与高 32 位并拼装。
- *
- * @param dev 目标 IOAPIC 设备描述符
- * @param pin 局部引脚号（0 .. max_intr_entries - 1）
- * @return ioapic_rte_t 当前 64 位 RTE 值；参数非法返回全屏蔽占位值
+ * @brief 并发安全读取指定 IOAPIC 引脚的当前 64 位硬件 RTE（含实时 Delivery Status / Remote IRR）
  */
 ioapic_rte_t ioapic_read_rte(ioapic_device_t *dev, uint8 pin) {
     if (dev == NULL || dev->hw_res == NULL || (uint16)pin >= dev->max_intr_entries) {
@@ -105,6 +102,7 @@ ioapic_rte_t ioapic_read_rte(ioapic_device_t *dev, uint8 pin) {
     uint8  high_idx = (uint8)(low_idx + 1U);
     uint64 irq_flags;
 
+    /* 关中断加锁：防止多核或中断嵌套冲掉 IOREGSEL 索引寄存器 */
     spin_lock_irqsave(&dev->lock, &irq_flags);
     uint32 low  = ioapic_read_unlocked(dev, low_idx);
     uint32 high = ioapic_read_unlocked(dev, high_idx);
@@ -114,16 +112,12 @@ ioapic_rte_t ioapic_read_rte(ioapic_device_t *dev, uint8 pin) {
 }
 
 /**
- * @brief 原子安全写入指定 IOAPIC 引脚的 64 位 RTE
+ * @brief 原子安全写入指定 IOAPIC 引脚的 64 位 RTE（严格防幽灵中断三步写序）
  *
- * 整个“先屏蔽低 32 位 -> 写高 32 位 ->（按需）解除屏蔽低 32 位 -> 刷新 shadow_rtes[]”
- * 过程均在单控制器关中断自旋锁保护下完成：
- *   - 防止先写高 32 位或先写低 32 位期间，硬件以“旧目标+新向量”或“新目标+旧向量”发出幽灵中断；
- *   - 防止多核并发访问同一颗 IOAPIC 时相互踩踏 IOREGSEL 索引寄存器。
- *
- * @param dev 目标 IOAPIC 设备描述符
- * @param pin 局部引脚号（0 .. max_intr_entries - 1）
- * @param rte 待写入的 64 位 RTE
+ * 写序原理解释：
+ *   IOAPIC 一次只能写 32 位，若直接先写低 32 位（带 Mask=0）再写高 32 位，
+ *   两次写之间若恰好触发外设中断，硬件会用“新向量 + 旧目标 CPU”发出幽灵中断。
+ *   因此必须：1) 先写带 Mask=1 的低 32 位；2) 再写高 32 位；3) 如需解屏蔽则补写最终低 32 位。
  */
 void ioapic_write_rte(ioapic_device_t *dev, uint8 pin, ioapic_rte_t rte) {
     if (dev == NULL || dev->hw_res == NULL || (uint16)pin >= dev->max_intr_entries) {
@@ -142,30 +136,28 @@ void ioapic_write_rte(ioapic_device_t *dev, uint8 pin, ioapic_rte_t rte) {
 
     spin_lock_irqsave(&dev->lock, &irq_flags);
 
-    /* 1. 先写入带 Mask=1 的低 32 位，确保切换目标 CPU 期间不会触发幽灵中断 */
+    /* 1. 先屏蔽低 32 位，阻断配置窗口内的在途中断 */
     ioapic_write_unlocked(dev, low_idx, masked_low);
 
-    /* 2. 再写入高 32 位（目标 Local APIC ID / 逻辑目标掩码） */
+    /* 2. 写入高 32 位（目标 Local APIC ID / 逻辑目标掩码） */
     ioapic_write_unlocked(dev, high_idx, final_high);
 
-    /* 3. 若调用方期望解除屏蔽（Mask=0），最后补写一次正式低 32 位生效 */
+    /* 3. 若调用方期望放行中断（Mask=0），最后补写正式低 32 位生效 */
     if (IOAPIC_RTE_GET_MASK(rte) == IOAPIC_UNMASKED) {
         ioapic_write_unlocked(dev, low_idx, final_low);
     }
 
-    /* 4. 同步刷新尾部柔性数组镜像 RTE，确保与硬件最终配置严格一致 */
+    /* 4. 同步刷新尾部柔性数组镜像 RTE，供 Mask 加速与 S3 唤醒回刷 */
     dev->shadow_rtes[pin] = rte;
 
     spin_unlock_irqrestore(&dev->lock, irq_flags);
 }
 
 /**
- * @brief 内部公共辅助：加锁切换单个引脚的 Mask 位
+ * @brief 内部公共辅助：加锁切换单引脚屏蔽状态
  */
 static void ioapic_set_pin_mask(ioapic_device_t *dev, uint8 pin, uint8 masked) {
     if (dev == NULL || dev->hw_res == NULL || (uint16)pin >= dev->max_intr_entries) {
-        PR_ERROR("[IOAPIC] set_pin_mask invalid args (dev=%#lx, pin=%d)\n",
-                 (uint64)dev, (int32)pin);
         return;
     }
 
@@ -175,29 +167,18 @@ static void ioapic_set_pin_mask(ioapic_device_t *dev, uint8 pin, uint8 masked) {
     spin_unlock_irqrestore(&dev->lock, irq_flags);
 }
 
-/**
- * @brief 屏蔽指定 IOAPIC 的单个引脚
- */
 void ioapic_mask_pin(ioapic_device_t *dev, uint8 pin) {
     ioapic_set_pin_mask(dev, pin, IOAPIC_MASKED);
 }
 
-/**
- * @brief 解除屏蔽指定 IOAPIC 的单个引脚
- */
 void ioapic_unmask_pin(ioapic_device_t *dev, uint8 pin) {
     ioapic_set_pin_mask(dev, pin, IOAPIC_UNMASKED);
 }
 
 /**
- * @brief 向支持定向 EOI（硬件版本 >= 0x20）的 IOAPIC 发送 EOI
+ * @brief 向支持定向 EOI（硬件版本 >= 0x20）的 IOAPIC 发送定向 EOI
  *
- * 适用于电平触发（Level-Triggered）中断场景：当 Local APIC 开启
- * Suppress EOI Broadcast（SVR Bit 12）时，内核需手动写 EOIR 清除远程 IRR。
- * 该寄存器为独立 MMIO 偏移 0x40，无需经过 IOREGSEL，可直接原子写入。
- *
- * @param dev    目标 IOAPIC 设备描述符
- * @param vector 待应答的中断向量号
+ * 偏移 0x40 的 EOIR 为独立 MMIO 寄存器，不经过 IOREGSEL，可直接原子写入。
  */
 void ioapic_eoi(ioapic_device_t *dev, uint8 vector) {
     if (dev == NULL || dev->hw_res == NULL) {
@@ -209,50 +190,63 @@ void ioapic_eoi(ioapic_device_t *dev, uint8 vector) {
 }
 
 /* =========================================================================
- * 3. 全局 GSI 寻址、按需 ISO 查询与按 GSI 路由封装
+ * 3. 全局 GSI 寻址（直扫 g_irqchip_class 功能类链表，彻底告别 ioapic_info_t）
  * ========================================================================= */
 
+typedef struct {
+    uint32           gsi;     /* 待查找的全局系统中断号 */
+    uint8           *out_pin; /* 输出参数：对应的局部引脚号 */
+    ioapic_device_t *matched; /* 命中的 IOAPIC 控制器指针 */
+} ioapic_gsi_query_t;
+
 /**
- * @brief 根据全局系统中断号（GSI）查找归属的 IOAPIC 控制器与局部引脚号
- *
- * 每颗 IOAPIC 负责连续的全局中断区间 [gsi_base, gsi_base + max_intr_entries - 1]。
- *
- * @param gsi     全局系统中断号
- * @param out_pin 若非 NULL，返回对应的局部引脚号（gsi - dev->gsi_base）
- * @return ioapic_device_t* 匹配的 IOAPIC 设备指针，未命中返回 NULL
+ * @brief device_class_for_each 回调函数：判断当前 irqchip 设备是否覆盖目标 GSI 区间
+ */
+static int32 ioapic_match_gsi_cb(device_t *dev, void *ctx) {
+    ioapic_gsi_query_t *q = (ioapic_gsi_query_t *)ctx;
+
+    /* 过滤同一功能类下可能挂载的非 IOAPIC 中断控制器 */
+    if (dev->driver != &ioapic_driver.drv) {
+        return 0;
+    }
+
+    ioapic_device_t *ioapic = (ioapic_device_t *)dev->driver_data;
+    if (ioapic == NULL || ioapic->hw_res == NULL || ioapic->max_intr_entries == 0U) {
+        return 0;
+    }
+
+    /* 检查 GSI 是否落在本芯片负责的 [gsi_base, gsi_base + max_intr_entries - 1] 区间内 */
+    if (q->gsi >= ioapic->gsi_base &&
+        q->gsi < ioapic->gsi_base + (uint32)ioapic->max_intr_entries) {
+        if (q->out_pin != NULL) {
+            *q->out_pin = (uint8)(q->gsi - ioapic->gsi_base);
+        }
+        q->matched = ioapic;
+        return 1; /* 返回非 0 立即中止遍历 */
+    }
+
+    return 0;
+}
+
+/**
+ * @brief 按全局系统中断号（GSI）反查归属 IOAPIC 控制器与局部引脚号
  */
 ioapic_device_t *ioapic_find_by_gsi(uint32 gsi, uint8 *out_pin) {
-    if (ioapic_info.devices == NULL) {
-        return NULL;
-    }
+    ioapic_gsi_query_t query = {
+        .gsi     = gsi,
+        .out_pin = out_pin,
+        .matched = NULL
+    };
 
-    for (uint32 i = 0U; i < ioapic_info.ioapic_count; i++) {
-        ioapic_device_t *dev = ioapic_info.devices[i];
-        if (dev == NULL || dev->hw_res == NULL || dev->max_intr_entries == 0U) {
-            continue;
-        }
-        if (gsi >= dev->gsi_base && gsi < dev->gsi_base + (uint32)dev->max_intr_entries) {
-            if (out_pin != NULL) {
-                *out_pin = (uint8)(gsi - dev->gsi_base);
-            }
-            return dev;
-        }
-    }
-
-    return NULL;
+    (void)device_class_for_each(&g_irqchip_class, ioapic_match_gsi_cb, &query);
+    return query.matched;
 }
 
 /**
  * @brief 按需直查 ACPI MADT ISO，解析传统 ISA IRQ（如 ACPI SCI）对应的最终 GSI 与电气属性
  *
- * 严格遵循 ACPI Pull 架构：不在内存中常驻缓存 ISO 数组，直接通过 O(1) 缓存的
- * ACPI_FOR_EACH_SUBTABLE 实时扫描 MADT 中的 MADT_TYPE_ISO 子表。
- * 若未命中覆盖项，则回退为 ISA 总线默认规则（恒等映射、高电平有效、边沿触发）。
- *
- * @param isa_irq          传统 ISA IRQ 号（0 .. 15）
- * @param out_polarity     输出引脚极性（IOAPIC_POLARITY_HIGH / LOW），可传 NULL
- * @param out_trigger_mode 输出触发模式（IOAPIC_TRIGGER_EDGE / LEVEL），可传 NULL
- * @return uint32          最终对应的全局系统中断号（GSI）
+ * 严格遵循 ACPI Pull 模式：不分配常驻 ISO 缓存数组，需要时通过 O(1) 缓存的
+ * ACPI_FOR_EACH_SUBTABLE 实时扫描 MADT_TYPE_ISO；未命中时回退 ISA 默认（恒等、高有效、边沿）。
  */
 uint32 ioapic_isa_irq_to_gsi(uint8 isa_irq, uint8 *out_polarity, uint8 *out_trigger_mode) {
     uint32 gsi      = (uint32)isa_irq;
@@ -266,7 +260,7 @@ uint32 ioapic_isa_irq_to_gsi(uint8 isa_irq, uint8 *out_polarity, uint8 *out_trig
 
         gsi = iso->global_system_interrupt;
 
-        /* 解析极性标志（Bit [1:0]：00 遵循总线默认，01 高电平有效，11 低电平有效） */
+        /* 解码极性标志 Bit [1:0]（00=遵循总线默认, 01=高电平有效, 11=低电平有效） */
         uint16 pol_bits = (uint16)(iso->flags & MADT_INTI_POLARITY_MASK);
         if (pol_bits == MADT_INTI_POLARITY_LOW) {
             polarity = IOAPIC_POLARITY_LOW;
@@ -274,7 +268,7 @@ uint32 ioapic_isa_irq_to_gsi(uint8 isa_irq, uint8 *out_polarity, uint8 *out_trig
             polarity = IOAPIC_POLARITY_HIGH;
         }
 
-        /* 解析触发模式标志（Bit [3:2]：00 遵循总线默认，01 边沿触发，11 电平触发） */
+        /* 解码触发方式标志 Bit [3:2]（00=遵循总线默认, 01=边沿触发, 11=电平触发） */
         uint16 trg_bits = (uint16)(iso->flags & MADT_INTI_TRIGGER_MASK);
         if (trg_bits == MADT_INTI_TRIGGER_LEVEL) {
             trigger = IOAPIC_TRIGGER_LEVEL;
@@ -293,39 +287,22 @@ uint32 ioapic_isa_irq_to_gsi(uint8 isa_irq, uint8 *out_polarity, uint8 *out_trig
     return gsi;
 }
 
-/**
- * @brief 按全局 GSI 屏蔽中断
- */
 void ioapic_mask_gsi(uint32 gsi) {
     uint8 pin = 0U;
     ioapic_device_t *dev = ioapic_find_by_gsi(gsi, &pin);
-    if (dev == NULL) {
-        PR_ERROR("[IOAPIC] mask_gsi: no controller owns GSI %d\n", (int32)gsi);
-        return;
+    if (dev != NULL) {
+        ioapic_mask_pin(dev, pin);
     }
-    ioapic_mask_pin(dev, pin);
 }
 
-/**
- * @brief 按全局 GSI 解除屏蔽中断
- */
 void ioapic_unmask_gsi(uint32 gsi) {
     uint8 pin = 0U;
     ioapic_device_t *dev = ioapic_find_by_gsi(gsi, &pin);
-    if (dev == NULL) {
-        PR_ERROR("[IOAPIC] unmask_gsi: no controller owns GSI %d\n", (int32)gsi);
-        return;
+    if (dev != NULL) {
+        ioapic_unmask_pin(dev, pin);
     }
-    ioapic_unmask_pin(dev, pin);
 }
 
-/**
- * @brief 按全局 GSI 路由并写入完整 64 位 RTE
- *
- * @param gsi 全局系统中断号
- * @param rte 目标 64 位 RTE 配置
- * @return int32 成功返回 0，未找到归属控制器返回 -1
- */
 int32 ioapic_route_gsi(uint32 gsi, ioapic_rte_t rte) {
     uint8 pin = 0U;
     ioapic_device_t *dev = ioapic_find_by_gsi(gsi, &pin);
@@ -342,15 +319,9 @@ int32 ioapic_route_gsi(uint32 gsi, ioapic_rte_t rte) {
  * ========================================================================= */
 
 /**
- * @brief 纯硬件重置单个 IOAPIC：将全部引脚写入安全屏蔽初始态（零动态分配，可重复调用）
+ * @brief 纯硬件重置单个 IOAPIC：将全部引脚置为 Mask=1、Vector=0x20 的安全初始态
  *
- * 将所有引脚配置为：
- *   - Mask = 1（彻底屏蔽，待上层中断框架或外设驱动显式配置后再解屏蔽）；
- *   - Trigger = Edge、Polarity = High、Delivery = Fixed；
- *   - Vector = 0x20（合法外部中断向量下界，防止硅片缺陷芯片误发 0x00 异常）。
- * 同时经 ioapic_write_rte 自动同步刷新尾部柔性数组 shadow_rtes[]。
- *
- * @param dev 已完成柔性数组分配且 hw_res 有效的 IOAPIC 描述符
+ * 注：Vector 设为 0x20（合法外部中断下界）而非 0x00，防止部分缺陷芯片在极端毛刺下误发 #DE 异常。
  */
 void ioapic_reset_device(ioapic_device_t *dev) {
     if (dev == NULL || dev->hw_res == NULL || dev->max_intr_entries == 0U) {
@@ -382,12 +353,7 @@ void ioapic_reset_device(ioapic_device_t *dev) {
 }
 
 /**
- * @brief 深度休眠（S3）唤醒恢复单个 IOAPIC 的全部硬件重定向表项（零动态分配）
- *
- * S3 断电唤醒后，内核页表与 shadow_rtes[] 仍完好保留在 DRAM 中，但 IOAPIC 芯片内部
- * 寄存器已随断电复位。由于 shadow_rtes[] 为内嵌柔性数组，直接逐条回刷进硬件即可。
- *
- * @param dev 目标 IOAPIC 设备描述符
+ * @brief S3 唤醒恢复单个 IOAPIC：将常驻内存的 shadow_rtes[] 全量回刷至复位后的硬件寄存器
  */
 void ioapic_resume_device(ioapic_device_t *dev) {
     if (dev == NULL || dev->hw_res == NULL || dev->max_intr_entries == 0U) {
@@ -399,24 +365,101 @@ void ioapic_resume_device(ioapic_device_t *dev) {
     }
 }
 
+static int32 ioapic_resume_cb(device_t *dev, void *ctx) {
+    (void)ctx;
+    if (dev->driver == &ioapic_driver.drv) {
+        ioapic_resume_device((ioapic_device_t *)dev->driver_data);
+    }
+    return 0;
+}
+
 /**
- * @brief 深度休眠（S3）全局唤醒恢复入口
- *
- * 必须在唤醒早期、开中断（sti）之前由 BSP 调用：
- *   1) 重新屏蔽 8259A（防止 BIOS 唤醒路径将其重新打开）；
- *   2) 逐颗回刷所有已初始化 IOAPIC 的全部 RTE。
+ * @brief S3 全局唤醒恢复兼容入口（独立调用时重新屏蔽 8259A 并恢复全部 IOAPIC）
  */
 void ioapic_resume(void) {
     _8259A_8254_disable();
+    (void)device_class_for_each(&g_irqchip_class, ioapic_resume_cb, NULL);
+}
 
-    if (ioapic_info.devices == NULL) {
+/* =========================================================================
+ * 5. 标准 Platform 驱动生命周期回调（match -> probe -> suspend/resume）
+ * ========================================================================= */
+
+/** 平台总线兼容性匹配表（以 NULL 结尾） */
+static const char8 *const g_ioapic_match_table[] = {
+    IOAPIC_COMPATIBLE_STR,
+    NULL
+};
+
+/**
+ * @brief Platform 驱动 probe 回调：校验标准 MMIO 资源、重置硬件并挂入 g_irqchip_class
+ */
+static int32 ioapic_plat_probe(device_t *dev) {
+    platform_device_t *pdev   = CONTAINER_OF(dev, platform_device_t, dev);
+    ioapic_device_t   *ioapic = CONTAINER_OF(pdev, ioapic_device_t, pdev);
+
+    /* 1. 校验平台设备是否已提供合法 MMIO 资源描述与有效映射 */
+    const dev_resource_t *mmio = platform_get_resource(pdev, DEV_RES_MMIO, 0U);
+    if (mmio == NULL || ioapic->hw_res == NULL) {
+        PR_ERROR("[IOAPIC] probe failed: missing MMIO resource on '%s'\n", dev->name);
+        return -1;
+    }
+
+    /* 2. 绑定私有上下文指针，供 g_irqchip_class 遍历及 suspend/resume 直接取用 */
+    dev->driver_data = ioapic;
+
+    /* 3. 纯硬件全引脚安全屏蔽重置 */
+    ioapic_reset_device(ioapic);
+
+    /* 4. 挂入跨总线中断控制器功能类 g_irqchip_class，供全局 GSI 路由查找与 DAG 依赖引用 */
+    (void)device_attach_class(dev, &g_irqchip_class);
+    return 0;
+}
+
+/**
+ * @brief Platform 驱动 remove / shutdown 回调：屏蔽所有硬件引脚，杜绝卸载或关机后野中断
+ */
+static void ioapic_plat_remove(device_t *dev) {
+    ioapic_device_t *ioapic = (ioapic_device_t *)dev->driver_data;
+    if (ioapic == NULL) {
         return;
     }
-
-    for (uint32 i = 0U; i < ioapic_info.ioapic_count; i++) {
-        ioapic_resume_device(ioapic_info.devices[i]);
+    for (uint16 pin = 0U; pin < ioapic->max_intr_entries; pin++) {
+        ioapic_mask_pin(ioapic, (uint8)pin);
     }
-
-    PR_INFO("[IOAPIC] Resumed %d IOAPIC controller(s) from shadow RTEs.\n",
-            (int32)ioapic_info.ioapic_count);
+    dev->driver_data = NULL;
 }
+
+/**
+ * @brief Platform 驱动 suspend 回调（shadow_rtes[] 始终与硬件一致，无需额外保存动作）
+ */
+static int32 ioapic_plat_suspend(device_t *dev) {
+    (void)dev;
+    return 0;
+}
+
+/**
+ * @brief Platform 驱动 resume 回调（由 device_resume_all() 按 DAG 拓扑正序最早唤醒调用）
+ */
+static int32 ioapic_plat_resume(device_t *dev) {
+    ioapic_device_t *ioapic = (ioapic_device_t *)dev->driver_data;
+    if (ioapic == NULL) {
+        return -1;
+    }
+    ioapic_resume_device(ioapic);
+    return 0;
+}
+
+/** 全局 IOAPIC 平台驱动描述符 */
+platform_driver_t ioapic_driver = {
+    .drv = {
+        .name     = "ioapic",
+        .bus      = &platform_bus,
+        .probe    = ioapic_plat_probe,
+        .remove   = ioapic_plat_remove,
+        .suspend  = ioapic_plat_suspend,
+        .resume   = ioapic_plat_resume,
+        .shutdown = ioapic_plat_remove
+    },
+    .match_table = g_ioapic_match_table
+};

@@ -1,0 +1,73 @@
+#include "device_core.h"
+#include "platform_bus.h"
+#include "../include/printk.h"
+
+/**
+ * @file device_core_init.c
+ * @brief MOS_UEFI 设备模型子系统启动初始化模块（对应 init/device_core_init.c）
+ *
+ * 职责划分（严格遵循三文件分离原则）：
+ *   - drivers/base/device_core.{h,c} ：纯机制层（设备树、总线撮合、功能类、DAG 依赖图）；
+ *   - init/device_core_init.c        ：策略与装配层（定义全局内置功能类并按序注册总线）。
+ *
+ * 推荐内核启动调用链：
+ *   acpi_init() -> slub_init() / vmalloc_init() -> device_core_init()
+ *   -> ioapic_init() -> hpet_init() -> [后续 pcie_init() / usb_init() ...]
+ */
+
+/* =========================================================================
+ * 1. 系统内置跨总线功能设备类（device_class_t）全局实例
+ *
+ * 说明：
+ *   这些功能类面向内核上层子系统（中断核心、时间核心、VFS/块层、网络栈、输入子系统），
+ *   与底层物理总线（platform / pcie / usb / acpi）完全正交。
+ * ========================================================================= */
+
+/** 中断控制器类：聚合多颗 IOAPIC（以及未来可能接入的其他平台中断控制器） */
+device_class_t g_irqchip_class = { .name = "irqchip" };
+
+/** 高精度时钟与定时控制器类：聚合 HPET 等平台时钟硬件 */
+device_class_t g_clock_class   = { .name = "clock"   };
+
+/** 块存储设备类：未来跨总线聚合 PCIe NVMe、USB U 盘、VirtIO-Blk、RAMDisk */
+device_class_t g_block_class   = { .name = "block"   };
+
+/** 网络接口设备类：未来跨总线聚合 PCIe 以太网卡、Wi-Fi、USB 网卡 */
+device_class_t g_net_class     = { .name = "net"     };
+
+/** 输入设备类：未来跨总线聚合 USB 键鼠、I2C 触控板、ACPI 电源键/合盖开关 */
+device_class_t g_input_class   = { .name = "input"   };
+
+/* =========================================================================
+ * 2. 设备模型子系统总初始化入口
+ * ========================================================================= */
+
+/**
+ * @brief 初始化全局设备树、内置 platform_bus 与 5 个核心跨总线功能设备类
+ *
+ * 执行步骤：
+ *   1. device_core_setup() 初始化虚拟根节点 root_dev 及各全局链表（零堆分配）；
+ *   2. platform_bus_init() 注册主板平台总线，供 IOAPIC / HPET / UART / IOMMU 挂载；
+ *   3. 依次注册 irqchip / clock / block / net / input 五个基础功能类。
+ *
+ * 后续横向扩展只需在此追加总线注册（如 pcie_bus_init()、usb_bus_init()、acpi_bus_init()），
+ * 无需修改 device_core.c 核心代码。
+ */
+void device_core_init(void) {
+    /* 1. 初始化全局设备树虚拟根节点及总线/功能类/DAG 总表 */
+    device_core_setup();
+
+    /* 2. 注册内置平台总线 platform_bus */
+    if (platform_bus_init() != 0) {
+        PR_ERROR("[DEV] Failed to register platform_bus.\n");
+    }
+
+    /* 3. 注册跨总线基础功能设备类 */
+    (void)device_class_register(&g_irqchip_class);
+    (void)device_class_register(&g_clock_class);
+    (void)device_class_register(&g_block_class);
+    (void)device_class_register(&g_net_class);
+    (void)device_class_register(&g_input_class);
+
+    PR_OK("[DEV] Device Tree, DAG & Bus Core ready (platform_bus + 5 core classes).\n");
+}
