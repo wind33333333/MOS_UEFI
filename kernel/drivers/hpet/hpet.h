@@ -1,13 +1,13 @@
 #pragma once
 
 #include "../x64/cpu_registers.h"
-#include "../../include/moslib.h"
+#include "../include/moslib.h"
 #include "../time/time_core.h"
 #include "../device_core/platform_bus.h"
 
 /**
  * @file hpet.h
- * @brief x86-64 HPET 高精度事件定时器驱动头文件（接入 platform_bus、g_clock_class 与 DAG）
+ * @brief x86-64 HPET 高精度事件定时器驱动头文件（2 层继承 + driver_data 组合模型）
  *
  * 架构设计要点：
  *   1. 控制面与数据面彻底分离：
@@ -15,8 +15,11 @@
  *        并在非 FSB 模式下通过 device_link_add() 建立到 IOAPIC 的跨总线 DAG 依赖边；
  *      - 数据面热路径（hpet_cs_read / hpet_ce_set_next_event / hpet_interrupt_handler）
  *        直接经 cs->priv / ce->priv / dev_id 直达硬件寄存器，零总线查找开销。
- *   2. 组合继承 platform_device_t + 尾部柔性数组 timers[] 单次连续分配，
- *      消除旧版 hpet_info_t 全局指针数组，天然支持多控制器与不同通道数拓扑。
+ *   2. 严格遵循“2 层继承 + driver_data 组合”模型（对齐 Linux 驱动模型）：
+ *      - 枚举层（hpet_init.c）仅解析 ACPI HPET 静态表，通过 platform_device_alloc() 注册
+ *        通用 platform_device_t（附带 MMIO 资源与只读 hpet_plat_data_t）；
+ *      - 驱动层（hpet.c）在 probe() 中映射 MMIO、校验时钟周期、独立分配纯驱动私有结构体
+ *        hpet_device_t（头部 + 尾部柔性数组 timers[]），经 platform_set_drvdata() 绑定。
  */
 
 /* =========================================================================
@@ -107,8 +110,21 @@ _Static_assert(__builtin_offsetof(hpet_hw_regs_t, main_counter)       == 0x0F0U,
 _Static_assert(__builtin_offsetof(hpet_hw_regs_t, timers)             == 0x100U, "timers offset mismatch");
 
 /* =========================================================================
- * 3. HPET 逻辑通道上下文与平台设备描述符（尾部柔性数组连续布局）
+ * 3. 固件平台元数据（platform_data）与纯驱动私有上下文（driver_data）
+ *
+ * 彻底告别 3 层继承：
+ *   - 枚举层通过 platform_device_alloc() 携带只读 hpet_plat_data_t；
+ *   - 驱动层在 probe() 中按实际通道数分配 hpet_device_t + timers[]，
+ *     通过 platform_set_drvdata(pdev, hpet) 组合挂载到 device_t.driver_data。
  * ========================================================================= */
+
+/**
+ * @brief ACPI HPET 枚举层传递给 HPET 驱动的只读平台元数据（存入 pdev->platform_data）
+ */
+typedef struct {
+    uint8  hpet_number;  /* ACPI HPET 表声明的实例序号（0, 1, ...） */
+    uint16 minimum_tick; /* ACPI HPET 表声明的最小安全 Tick 间隔 */
+} hpet_plat_data_t;
 
 struct hpet_device_t;
 
@@ -116,7 +132,7 @@ struct hpet_device_t;
  * @brief HPET 单个定时器通道软件上下文（紧随 hpet_device_t 尾部连续分布）
  */
 typedef struct hpet_timer_t {
-    struct hpet_device_t *dev;            /* 反向指向所属 HPET 控制器实体，解除单设备硬编码 */
+    struct hpet_device_t *dev;            /* 反向指向所属 HPET 控制器私有上下文，解除单设备硬编码 */
     uint8                 id;             /* 通道编号（0 .. num_timers - 1） */
     boolean               is_present;     /* 硬件是否真实存在该通道 */
 
@@ -147,29 +163,31 @@ typedef struct hpet_timer_t {
 } hpet_timer_t;
 
 /**
- * @brief HPET 平台设备描述符（单次连续分配：platform_device_t + 元数据 + timers[]）
+ * @brief HPET 驱动私有运行时上下文（纯组合对象，不继承 platform_device_t）
+ *
+ * 内存连续布局（在 hpet_plat_probe 中单次 kzalloc，在 hpet_plat_remove 中 kfree）：
+ *   [ hpet_device_t 头部 | timers[0] | ... | timers[num_timers - 1] ]
  */
 typedef struct hpet_device_t {
-    platform_device_t pdev;           /* 标准平台设备基类（接入设备树、platform_bus 与 S3 电源管理） */
-    dev_resource_t    res[1];         /* 内嵌 MMIO 物理资源描述符 */
+    platform_device_t *pdev;           /* 反向指向所属平台设备（组合关系，非内嵌继承） */
 
-    uint64            phys_base_addr; /* 从 ACPI HPET 表读取的物理基址（通常 0xFED00000） */
-    hpet_hw_regs_t   *hw_regs;        /* 经 io_remap 映射后的非缓存虚拟基址 */
+    uint64             phys_base_addr; /* 从 platform_device MMIO 资源读取的物理基址 */
+    hpet_hw_regs_t    *hw_regs;        /* 经 io_remap 映射后的非缓存虚拟基址 */
 
     /* 全局硬件能力与时钟参数只读缓存 */
-    uint64            freq_hz;        /* 物理计数频率（Hz，四舍五入降低整数截断误差） */
-    uint32            period_fs;      /* 单 tick 周期（飞秒） */
-    uint16            minimum_tick;   /* ACPI HPET 表声明的最小安全 Tick 间隔 */
-    uint8             hpet_number;    /* ACPI HPET 表声明的实例序号（0, 1, ...） */
-    uint8             revision_id;    /* 硬件修订版本号 */
-    boolean           supports_64bit; /* 主计数器是否原生 64 位 */
-    boolean           legacy_routing; /* 是否支持 Legacy Replacement 路由 */
+    uint64             freq_hz;        /* 物理计数频率（Hz，四舍五入降低整数截断误差） */
+    uint32             period_fs;      /* 单 tick 周期（飞秒） */
+    uint16             minimum_tick;   /* ACPI HPET 表声明的最小安全 Tick 间隔 */
+    uint8              hpet_number;    /* ACPI HPET 表声明的实例序号（0, 1, ...） */
+    uint8              revision_id;    /* 硬件修订版本号 */
+    boolean            supports_64bit; /* 主计数器是否原生 64 位 */
+    boolean            legacy_routing; /* 是否支持 Legacy Replacement 路由 */
 
-    uint32            lock;           /* 设备级锁：仅保护 general_config 与全局重置，不与单通道热路径竞争 */
-    uint8             num_timers;     /* 有效物理通道总数（1..32），决定尾部柔性数组长度 */
+    uint32             lock;           /* 设备级锁：仅保护 general_config 与全局重置，不与单通道热路径竞争 */
+    uint8              num_timers;     /* 有效物理通道总数（1..32），决定尾部柔性数组长度 */
 
-    /* 尾部柔性数组（必须位于结构体末尾）：与设备头单次连续分配 */
-    hpet_timer_t      timers[];
+    /* 尾部柔性数组（必须位于结构体末尾）：与驱动私有头单次连续分配 */
+    hpet_timer_t       timers[];
 } hpet_device_t;
 
 /** 全局 HPET 平台驱动实例与系统主时钟源 / 主广播定时器对象 */

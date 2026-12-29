@@ -6,9 +6,10 @@
  * @file device_core_init.c
  * @brief MOS_UEFI 设备模型子系统启动初始化模块（对应 init/device_core_init.c）
  *
- * 职责划分（严格遵循三文件分离原则）：
- *   - drivers/base/device_core.{h,c} ：纯机制层（设备树、总线撮合、功能类、DAG 依赖图）；
- *   - init/device_core_init.c        ：策略与装配层（定义全局内置功能类并按序注册总线）。
+ * 职责划分（严格遵循三文件分离与“2 层继承 + driver_data 组合”原则）：
+ *   - drivers/base/device_core.{h,c}  ：第 1 层机制核心（设备树、总线撮合、功能类、DAG 依赖图）；
+ *   - drivers/base/platform_bus.{h,c} ：第 2 层总线设备（platform_device_t 内嵌 device_t）；
+ *   - init/device_core_init.c         ：策略与装配层（定义全局内置功能类并按序注册总线）。
  *
  * 推荐内核启动调用链：
  *   acpi_init() -> slub_init() / vmalloc_init() -> device_core_init()
@@ -21,6 +22,7 @@
  * 说明：
  *   这些功能类面向内核上层子系统（中断核心、时间核心、VFS/块层、网络栈、输入子系统），
  *   与底层物理总线（platform / pcie / usb / acpi）完全正交。
+ *   具体驱动在 probe() 完成私有上下文（driver_data）初始化后，将设备挂入对应功能类。
  * ========================================================================= */
 
 /** 中断控制器类：聚合多颗 IOAPIC（以及未来可能接入的其他平台中断控制器） */

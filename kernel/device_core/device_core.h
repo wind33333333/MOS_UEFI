@@ -1,25 +1,32 @@
 #pragma once
-#include "../include/moslib.h"
+
 #include "../include/list.h"
+#include "../include/moslib.h"
 
 /**
  * @file device_core.h
  * @brief MOS_UEFI 全局设备树、总线、驱动、功能类与轻量级 DAG 依赖图核心头文件
  *
- * 架构设计总览（零拷贝四视图）：
- *   系统中每一个物理或虚拟硬件控制器在堆中仅分配一次外层结构体内存（如 ioapic_device_t、
- *   hpet_device_t、pcie_device_t），其内部嵌入的通用基类 device_t 同时被织入四套正交视图：
+ * 架构设计总览（2 层继承 + driver_data 组合 + 零拷贝四视图）：
+ *   严格遵循 Linux 内核标准驱动模型，避免 3 层继承导致的枚举层与驱动层耦合：
+ *     - 第 1 层（通用基类）：device_t（本文件定义，持有拓扑、总线、功能类、DAG 与 driver_data）；
+ *     - 第 2 层（总线设备）：platform_device_t / pcie_device_t / usb_device_t 内嵌 device_t；
+ *     - 驱动私有上下文（组合，非继承）：如 ioapic_device_t / hpet_device_t 在 probe() 中动态分配，
+ *       通过 dev_set_drvdata(dev, priv) 挂接到 device_t.driver_data，在 remove() 中释放。
+ *
+ *   每一个注册到系统的总线设备通过其内嵌的 device_t 同时被织入四套正交视图：
  *     1. 纵向物理拓扑树（parent / children / sibling）
  *        - 跨总线表达真实的物理供电、复位与总线桥接层级（例如 root -> pci_host0 -> xhci0 -> usb_kbd0）；
  *        - 负责热拔出时的级联子树卸载，以及父子节点间的引用计数保活。
  *     2. 横向总线链表（bus->devices / bus->drivers via bus_node）
  *        - 按连接协议隔离（platform_bus / pcie_bus / usb_bus / acpi_bus / cpu_bus）；
- *        - 每条总线独立定义 match(dev, drv) 匹配规则，实现“设备先到”与“驱动先到”的双向自动撮合。
+ *        - 每条总线独立定义 match(dev, drv) 匹配规则，实现“设备先到”与“驱动先到”的双向自动撮合，
+ *          并支持 DEV_ERR_PROBE_DEFER 延迟探测以彻底消除模块启动顺序耦合。
  *     3. 横向跨总线功能设备类（dev_class->devices via class_node）
  *        - 对应 Linux /sys/class/ 思想，屏蔽底层总线差异，按对外功能聚合设备
  *          （如 irqchip / clock / block / net / input）。
  *     4. 轻量级跨总线依赖图（DAG：links_to_suppliers / links_to_consumers）
- *        - 解决“两设备在树上无父子关系、但 S3 休眠/唤醒存在严格先后顺序”的现代硬件难题
+ *        - 解决“两设备在树上无父子关系、但 S3 休眠/唤醒与关机存在严格先后顺序”的现代硬件难题
  *          （如 PCIe NVMe 依赖 Platform IOMMU，非 FSB HPET 依赖 IOAPIC）；
  *        - 创建边时强制执行成环检测，严格维护有向无环图（DAG）不变式。
  *
@@ -30,7 +37,7 @@
  */
 
 /* =========================================================================
- * 1. 全局常量与通用侵入式链表遍历宏
+ * 1. 全局常量、标准错误码与通用侵入式链表遍历宏
  *
  * 依赖 ../../include/moslib.h 提供的标准双向链表与并发原语：
  *   - list_head_t / list_head_init / list_add / list_add_tail / list_del / list_empty
@@ -46,6 +53,15 @@
 
 /** 递归打印设备树与 DAG 成环检测的最大深度防线（防止畸形拓扑耗尽内核栈） */
 #define DEVICE_TREE_MAX_DEPTH   16U
+
+/**
+ * @brief 延迟探测约定返回码（对齐 Linux -EPROBE_DEFER）
+ *
+ * 当驱动在 probe() 中发现所依赖的上游供应者（如 IOAPIC / IOMMU / 电源域）尚未就绪时，
+ * 释放已申请的局部资源后返回此值；device_core 会将该设备挂入全局延迟探测队列，
+ * 每当系统中任意其他设备 probe 成功时自动重试绑定，彻底消除启动初始化顺序耦合。
+ */
+#define DEV_ERR_PROBE_DEFER     (-517)
 
 /**
  * @brief 正向只读遍历双向链表
@@ -115,7 +131,7 @@ typedef enum {
 } device_state_t;
 
 /* 跨总线依赖边（device_link_t）行为标志位 */
-#define DL_FLAG_PM_ORDER        (1U << 0) /* 电源管理保序：supplier 必先于 consumer 唤醒、晚于其休眠 */
+#define DL_FLAG_PM_ORDER        (1U << 0) /* 电源管理与关机保序：supplier 先唤醒、晚休眠/关机 */
 #define DL_FLAG_STATELESS       (1U << 1) /* 无状态纯依赖边：不干预 probe，随任一端注销自动回收 */
 
 /* =========================================================================
@@ -168,7 +184,8 @@ typedef struct device_class_t {
  * @brief 总线抽象契约（如 platform_bus / pcie_bus / usb_bus / acpi_bus / cpu_bus）
  *
  * 每条总线独立维护两条横向链表（devices 与 drivers），并通过 match() 函数
- * 实现该总线专属的硬件 ID / 兼容字符串匹配逻辑。
+ * 实现该总线专属的硬件 ID / 兼容字符串匹配逻辑；同时提供可选的总线级生命周期包装钩子
+ * （probe / remove / suspend / resume / shutdown），便于 PCIe 等总线统一管理 D0/D3hot 与配置空间。
  */
 typedef struct bus_t {
     const char *name;       /* 总线全局唯一名称（如 "platform", "pcie", "usb"） */
@@ -195,6 +212,18 @@ typedef struct bus_t {
     void    (*remove)(struct device_t *dev);
 
     /**
+     * @brief 可选：总线级 S3 suspend 包装钩子（例如 PCIe 总线先调驱动 suspend 再切入 D3hot）
+     * @note  为 NULL 时核心层直接调用 dev->driver->suspend(dev)。
+     */
+    int32   (*suspend)(struct device_t *dev);
+
+    /**
+     * @brief 可选：总线级 S3 resume 包装钩子（例如 PCIe 总线先切回 D0、恢复 BAR 再调驱动 resume）
+     * @note  为 NULL 时核心层直接调用 dev->driver->resume(dev)。
+     */
+    int32   (*resume)(struct device_t *dev);
+
+    /**
      * @brief 可选：总线级 shutdown 钩子（优先于驱动 shutdown 执行）
      */
     void    (*shutdown)(struct device_t *dev);
@@ -215,23 +244,23 @@ typedef struct driver_t {
     struct bus_t *bus;       /* 声明该驱动所服务的目标总线 */
 
     /* 标准驱动生命周期多态接口（均保证在释放全部全局锁与总线锁后调用） */
-    int32 (*probe)(struct device_t *dev);    /* 匹配成功后初始化硬件、映射资源（返回 0 成功） */
-    void  (*remove)(struct device_t *dev);   /* 热拔出或驱动卸载时停机并释放驱动私有资源 */
+    int32 (*probe)(struct device_t *dev);    /* 匹配成功后分配驱动私有数据并初始化硬件（返回 0 成功） */
+    void  (*remove)(struct device_t *dev);   /* 热拔出或驱动卸载时停机并释放 driver_data 私有内存 */
     int32 (*suspend)(struct device_t *dev);  /* S3 休眠前保存寄存器并静默硬件（返回 0 成功） */
     int32 (*resume)(struct device_t *dev);   /* S3 唤醒后恢复硬件寄存器配置（返回 0 成功） */
-    void  (*shutdown)(struct device_t *dev); /* 系统关机/重启前彻底关闭 DMA 与中断输出 */
+    void  (*shutdown)(struct device_t *dev); /* 系统关机/重启前静默 DMA 与中断输出（不释放内存） */
 
     list_head_t   bus_node;  /* 挂入 bus->drivers 双向链表 */
 } driver_t;
 
 /**
- * @brief 全局通用设备节点基类（所有物理/虚拟设备均须内嵌此结构）
+ * @brief 全局通用设备节点基类（第 1 层基类，所有总线设备均须内嵌此结构）
  */
 typedef struct device_t {
     char8                  name[DEVICE_NAME_MAX]; /* 设备实例名（如 "ioapic0", "hpet0", "0000:00:14.0"） */
     uint32                 id;                    /* 全局唯一递增设备 ID（0 保留给虚拟根节点 root） */
     device_state_t         state;                 /* 当前生命周期状态（DEV_STATE_*） */
-    uint8                  pm_mark;               /* 内部 S3 DAG 拓扑排序临时三色标记（0未访/1在栈/2完成） */
+    uint8                  pm_mark;               /* 内部 S3/关机 DAG 拓扑排序临时三色标记（0/1/2） */
     uint32                 lock;                  /* 单设备级状态与绑定保护自旋锁 */
     volatile uint32        ref_count;             /* 原子引用计数（归零时自动调用 release 析构防 UAF） */
 
@@ -253,26 +282,57 @@ typedef struct device_t {
     list_head_t            links_to_suppliers;    /* 我依赖的上游供应者列表（device_link_t.consumer_node） */
     list_head_t            links_to_consumers;    /* 依赖我的下游消费者列表（device_link_t.supplier_node） */
 
-    /* ---- 全局注册序链表（天然满足父严格先于子，无 DAG 边时 S3 走免递归 O(N) 快路径） ---- */
-    list_head_t            all_node;              /* 挂入 g_device_all_list */
+    /* ---- 全局注册序链表与延迟探测队列 ---- */
+    list_head_t            all_node;              /* 挂入 g_device_all_list（父严格先于子） */
+    list_head_t            deferred_node;         /* 挂入 g_deferred_probe_list（DEV_ERR_PROBE_DEFER 队列） */
 
-    /* ---- 现代硬件跨总线元数据（NUMA / IOMMU / 驱动私有上下文） ---- */
+    /* ---- 现代硬件跨总线元数据（NUMA / IOMMU / 驱动私有组合指针） ---- */
     int32                  numa_node;             /* 亲和的 NUMA 节点编号（DEV_NUMA_NONE 表示无关） */
     void                  *iommu_domain;          /* 预留：Intel VT-d / AMD-Vi DMA 重映射域句柄 */
-    void                  *driver_data;           /* 驱动在 probe() 中绑定的私有控制结构体指针 */
 
     /**
-     * @brief 可选：对象析构释放回调（当 ref_count 原子减至 0 时自动调用）
-     * @note  动态 kzalloc 分配的设备应在此释放自身内存；静态全局变量设备可置 NULL。
+     * @brief 驱动私有运行时上下文指针（组合关系，对齐 Linux struct device.driver_data）
+     *
+     * 设计理由：
+     *   1. 下沉到基类 device_t 后，suspend/resume/shutdown 等只收 device_t* 的通用回调
+     *      可直接通过 dev_get_drvdata(dev) 取回驱动私有数据，无需按总线强转；
+     *   2. probe() 失败或 remove() 解绑完成后，device_core.c 自动将其清零防悬空指针；
+     *   3. 将“物理设备生命周期”与“驱动私有状态生命周期”彻底解耦，消除 3 层继承。
+     */
+    void                  *driver_data;
+
+    /**
+     * @brief 可选：总线设备对象析构回调（当 ref_count 原子减至 0 时自动调用）
+     * @note  仅负责释放总线设备自身（如 platform_device_t），驱动私有数据已在 remove() 中释放。
      */
     void (*release)(struct device_t *dev);
 } device_t;
 
 /* =========================================================================
- * 4. 对外核心 API 声明
+ * 4. 驱动私有数据标准内联存取器（对齐 Linux dev_set_drvdata / dev_get_drvdata）
  * ========================================================================= */
 
-/** 初始化设备树根节点及总线/功能类/DAG 总表（零动态分配，由 device_core_init 调用） */
+/**
+ * @brief 将驱动在 probe() 中分配的私有上下文指针绑定到通用设备基类
+ */
+static inline void dev_set_drvdata(device_t *dev, void *data) {
+    if (dev != NULL) {
+        dev->driver_data = data;
+    }
+}
+
+/**
+ * @brief 从通用设备基类取回已绑定的驱动私有上下文指针（未绑定时返回 NULL）
+ */
+static inline void *dev_get_drvdata(const device_t *dev) {
+    return (dev != NULL) ? dev->driver_data : NULL;
+}
+
+/* =========================================================================
+ * 5. 对外核心 API 声明
+ * ========================================================================= */
+
+/** 初始化设备树根节点及总线/功能类/DAG/延迟探测总表（零动态分配，由 device_core_init 调用） */
 void device_core_setup(void);
 
 /** 完整设备模型子系统启动入口（实现于 init/device_core_init.c，注册内置总线与 5 个基础功能类） */
@@ -281,7 +341,7 @@ void device_core_init(void);
 /** 获取全局设备树虚拟根节点指针（root_dev） */
 device_t *device_get_root(void);
 
-/* -------------------- 4.1 原子引用计数管理 -------------------- */
+/* -------------------- 5.1 原子引用计数管理 -------------------- */
 
 /** 递增设备原子引用计数，并返回 dev 自身便于链式赋值 */
 device_t *device_get(device_t *dev);
@@ -289,7 +349,7 @@ device_t *device_get(device_t *dev);
 /** 递减设备原子引用计数；若归零且设置了 release 回调，则立即执行析构释放 */
 void device_put(device_t *dev);
 
-/* -------------------- 4.2 总线管理接口 -------------------- */
+/* -------------------- 5.2 总线管理接口 -------------------- */
 
 /** 注册一条新总线到全局总线管理器（成功返回 0，参数非法或重名返回 -1） */
 int32 bus_register(bus_t *bus);
@@ -297,10 +357,10 @@ int32 bus_register(bus_t *bus);
 /** 按总线名称查找已注册的总线对象（未找到返回 NULL） */
 bus_t *bus_find_by_name(const char8 *name);
 
-/** 无锁安全遍历指定总线上的全部设备（回调期间已放锁并持有引用；fn 返回非 0 时提前终止） */
+/** 无锁安全遍历指定总线上的全部设备（双节点引用保活防放锁断链；fn 返回非 0 时提前终止） */
 int32 bus_for_each_device(bus_t *bus, int32 (*fn)(device_t *dev, void *ctx), void *ctx);
 
-/* -------------------- 4.3 跨总线功能类（device_class_t）接口 -------------------- */
+/* -------------------- 5.3 跨总线功能类（device_class_t）接口 -------------------- */
 
 /** 注册一个跨总线功能设备类（成功返回 0，非法或重名返回 -1） */
 int32 device_class_register(device_class_t *cls);
@@ -314,10 +374,10 @@ int32 device_attach_class(device_t *dev, device_class_t *cls);
 /** 将设备从当前所属功能类安全摘除（触发 cls->dev_removed） */
 void device_detach_class(device_t *dev);
 
-/** 无锁安全遍历某功能类下的全部设备（回调期间已放锁并持有引用；fn 返回非 0 时提前终止） */
+/** 无锁安全遍历某功能类下的全部设备（双节点引用保活防放锁断链；fn 返回非 0 时提前终止） */
 int32 device_class_for_each(device_class_t *cls, int32 (*fn)(device_t *dev, void *ctx), void *ctx);
 
-/* -------------------- 4.4 轻量级跨总线依赖边（DAG）接口 -------------------- */
+/* -------------------- 5.4 轻量级跨总线依赖边（DAG）接口 -------------------- */
 
 /**
  * @brief 建立一条跨总线有向依赖边：supplier -> consumer（内置 DFS 成环检测，严格保证 DAG）
@@ -332,7 +392,7 @@ device_link_t *device_link_add(device_t *supplier, device_t *consumer, uint32 fl
 /** 显式摘除并释放指定依赖边，同时归还对 supplier 与 consumer 的引用计数 */
 void device_link_del(device_link_t *link);
 
-/* -------------------- 4.5 设备与驱动注册 / 注销 / 自动匹配闭环 -------------------- */
+/* -------------------- 5.5 设备与驱动注册 / 注销 / 自动匹配闭环 -------------------- */
 
 /** 初始化 device_t 基础字段（链表头、ref_count=1、state=UNREGISTERED、numa_node=-1） */
 void device_init_struct(device_t *dev, const char8 *name, device_t *parent, bus_t *bus);
@@ -340,7 +400,7 @@ void device_init_struct(device_t *dev, const char8 *name, device_t *parent, bus_
 /** 注册设备至全局树与所属总线，并在无锁上下文中自动触发总线 match -> probe 绑定 */
 int32 device_register(device_t *dev);
 
-/** 注销设备（级联注销全子树 -> 清理 DAG 边 -> 摘功能类并 remove 驱动 -> 脱链 -> 释放初始引用） */
+/** 注销设备（级联注销全子树 -> 清理延迟队列与 DAG 边 -> 摘功能类并 remove -> 脱链释放） */
 void device_unregister(device_t *dev);
 
 /** 注册驱动至所属总线，并反向扫描认领该总线上所有尚未绑定的匹配设备 */
@@ -349,7 +409,10 @@ int32 driver_register(driver_t *drv);
 /** 注销驱动（从总线摘除驱动并自动解绑其名下所有设备） */
 void driver_unregister(driver_t *drv);
 
-/* -------------------- 4.6 全局电源管理与关机（树父子序 + DAG 依赖序双重保证） -------------------- */
+/** 手动触发一次全局延迟探测队列重试（通常由核心层在任意 probe 成功后自动触发） */
+void device_trigger_deferred_probes(void);
+
+/* -------------------- 5.6 全局电源管理与关机（树父子序 + DAG 依赖序双重保证） -------------------- */
 
 /** S3 深度休眠：按依赖逆序（子/消费者先于父/供应者）挂起全部设备，任一失败自动回滚唤醒 */
 int32 device_suspend_all(void);
@@ -357,10 +420,10 @@ int32 device_suspend_all(void);
 /** S3 唤醒恢复：按依赖正序（父/供应者先于子/消费者）恢复全部已休眠设备 */
 void device_resume_all(void);
 
-/** 关机/重启前：按拓扑逆序调用各总线或驱动的 shutdown() 静默硬件 */
+/** 关机/重启前：按树父子序 + DAG 依赖逆序调用各总线或驱动的 shutdown() 静默硬件 */
 void device_shutdown_all(void);
 
-/* -------------------- 4.7 调试自省接口 -------------------- */
+/* -------------------- 5.7 调试自省接口（均带 g_dev_tree_lock 并发保护） -------------------- */
 
 /** 按缩进树形视图打印全系统设备拓扑（包含总线、驱动、功能类、NUMA、引用计数与 DAG 依赖） */
 void device_dump_tree(void);

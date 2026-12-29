@@ -4,12 +4,16 @@
 
 /**
  * @file ioapic.h
- * @brief x86-64 I/O APIC 硬件控制器驱动头文件（接入 platform_bus 与 g_irqchip_class）
+ * @brief x86-64 I/O APIC 硬件控制器驱动头文件（2 层继承 + driver_data 组合模型）
  *
  * 架构设计要点：
  *   1. 纯 uint64 位域宏管理 64 位 RTE（彻底避免 C 位域结构体在不同编译器下的位序/对齐风险）；
- *   2. 组合继承 platform_device_t + 尾部柔性数组 shadow_rtes[] 单次连续分配，
- *      既支持多颗 IOAPIC 引脚数不同（24 / 32 / 120 针），又消灭了旧版 ioapic_info_t 全局数组；
+ *   2. 严格遵循“2 层继承 + driver_data 组合”模型（对齐 Linux 驱动模型）：
+ *      - 枚举层（ioapic_init.c）仅解析 ACPI MADT，通过 platform_device_alloc() 构造标准
+ *        platform_device_t（附带 MMIO 资源与只读 ioapic_plat_data_t）；
+ *      - 驱动层（ioapic.c）在 probe() 中映射 MMIO、读取实际引脚数，独立分配纯驱动私有结构体
+ *        ioapic_device_t（头部 + 尾部柔性数组 shadow_rtes[]），经 platform_set_drvdata() 绑定；
+ *      - 卸载驱动（remove）时仅释放 ioapic_device_t，底层 platform_device_t 节点不受影响。
  *   3. 严格遵循 ACPI Pull 模式：MADT ISO 中断源覆盖不常驻内存，按需通过 ioapic_isa_irq_to_gsi() 查询；
  *   4. 职责聚焦纯硬件寄存器控制与 S3 唤醒回刷，引脚分配与生命周期留给上层中断框架统一调度。
  */
@@ -192,31 +196,46 @@ _Static_assert(__builtin_offsetof(ioapic_hw_res_t, reg_win) == 0x10U, "IOWIN off
 _Static_assert(__builtin_offsetof(ioapic_hw_res_t, reg_eoi) == 0x40U, "EOIR offset mismatch");
 
 /* =========================================================================
- * 3. IOAPIC 平台设备描述符（组合继承 platform_device_t + 尾部柔性数组）
+ * 3. 固件平台元数据（platform_data）与纯驱动私有上下文（driver_data）
  *
- * 内存连续布局：
- *   [ platform_device_t + 元数据 | shadow_rtes[0] | ... | shadow_rtes[max_intr_entries - 1] ]
+ * 彻底告别 3 层继承：
+ *   - 枚举层通过 platform_device_alloc() 携带只读 ioapic_plat_data_t；
+ *   - 驱动层在 probe() 中按实际引脚数分配 ioapic_device_t + shadow_rtes[]，
+ *     通过 platform_set_drvdata(pdev, ioapic) 组合挂载到 device_t.driver_data。
  * ========================================================================= */
 
+/**
+ * @brief ACPI MADT 枚举层传递给 IOAPIC 驱动的只读平台元数据（存入 pdev->platform_data）
+ */
+typedef struct {
+    uint8  id;       /* ACPI MADT 声明的 IOAPIC 硬件 ID */
+    uint32 gsi_base; /* 本芯片负责的起始全局系统中断号（GSI Base） */
+} ioapic_plat_data_t;
+
+/**
+ * @brief IOAPIC 驱动私有运行时上下文（纯组合对象，不继承 platform_device_t）
+ *
+ * 内存连续布局（在 ioapic_plat_probe 中单次 kzalloc，在 ioapic_plat_remove 中 kfree）：
+ *   [ ioapic_device_t 头部 | shadow_rtes[0] | ... | shadow_rtes[max_intr_entries - 1] ]
+ */
 typedef struct ioapic_device_t {
-    platform_device_t pdev;             /* 标准平台设备基类（接入设备树、platform_bus 与 S3 电源管理） */
-    dev_resource_t    res[1];           /* 内嵌 MMIO 物理资源描述符（避免资源数组二次堆分配） */
+    platform_device_t *pdev;             /* 反向指向所属平台设备（组合关系，非内嵌继承） */
 
-    uint64            phys_addr;        /* MMIO 物理基地址（通常为 0xFEC00000 起） */
-    ioapic_hw_res_t  *hw_res;           /* 经 io_remap 映射后的内核非缓存 MMIO 虚拟基址 */
-    uint32            lock;             /* 单控制器 SMP + IRQ 并发自旋锁（保护 IOREGSEL+IOWIN 原子性） */
+    uint64             phys_addr;        /* MMIO 物理基地址（来自 platform_get_resource） */
+    ioapic_hw_res_t   *hw_res;           /* 经 io_remap 映射后的内核非缓存 MMIO 虚拟基址 */
+    uint32             lock;             /* 单控制器 SMP + IRQ 并发自旋锁（保护 IOREGSEL+IOWIN 原子性） */
 
-    uint8             id;               /* ACPI MADT 声明的 IOAPIC 硬件 ID */
-    uint8             version;          /* 硬件版本号（来自 IOAPIC_REG_VER[7:0]） */
-    uint16            max_intr_entries; /* 本芯片支持的总引脚数（1..256，用 uint16 防止 256 溢出） */
-    uint32            gsi_base;         /* 本芯片负责的起始全局系统中断号（GSI Base） */
+    uint8              id;               /* ACPI MADT 声明的 IOAPIC 硬件 ID */
+    uint8              version;          /* 硬件版本号（来自 IOAPIC_REG_VER[7:0]） */
+    uint16             max_intr_entries; /* 本芯片支持的总引脚数（1..256，用 uint16 防止 256 溢出） */
+    uint32             gsi_base;         /* 本芯片负责的起始全局系统中断号（GSI Base） */
 
     /**
      * 尾部柔性数组：纯硬件镜像 RTE 数组（长度 = max_intr_entries）
      *   - 用于 Mask/Unmask 单次 MMIO 写加速（省去先读后写）；
      *   - 用于 S3 休眠唤醒后直接将全部表项原样回刷至复位后的芯片寄存器。
      */
-    ioapic_rte_t      shadow_rtes[];
+    ioapic_rte_t       shadow_rtes[];
 } ioapic_device_t;
 
 /** 全局 IOAPIC 平台驱动实例（在 ioapic.c 中实现，由 ioapic_init 注册至 platform_bus） */

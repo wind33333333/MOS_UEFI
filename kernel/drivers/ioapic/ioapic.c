@@ -4,16 +4,19 @@
 #include "slub.h"
 #include "vmalloc.h"
 
-
 /**
  * @file ioapic.c
- * @brief x86-64 I/O APIC 硬件控制与标准 platform_driver 实现
+ * @brief x86-64 I/O APIC 硬件控制与标准 platform_driver 实现（2 层继承 + driver_data 组合）
  *
  * 职责：
  *   1. 安全重映射并屏蔽传统双 8259A PIC 及 8254 PIT；
  *   2. 提供 SMP + IRQ 并发安全的 64 位 RTE 读写、单引脚 Mask/Unmask 与定向 EOI；
- *   3. 经 g_irqchip_class 功能类链表动态反查任意全局 GSI 归属控制器（彻底告别静态全局数组）；
- *   4. 实现标准 platform_driver_t（probe / remove / suspend / resume / shutdown）。
+ *   3. 经 g_irqchip_class 功能类链表 + dev_get_drvdata() 动态反查任意全局 GSI 归属控制器；
+ *   4. 实现标准 platform_driver_t：
+ *      - probe()    ：读取平台资源与 platform_data -> io_remap -> 探测引脚数 -> kzalloc 私有
+ *                     ioapic_device_t（含 shadow_rtes[]）-> platform_set_drvdata() -> 重置并入类；
+ *      - remove()   ：屏蔽全部引脚并 kfree 释放驱动私有对象（底层 platform_device_t 完好无损）；
+ *      - shutdown() ：关机前仅静默硬件引脚，不释放内存。
  */
 
 /* 引用 device_core_init.c 中注册的中断控制器功能类 */
@@ -190,13 +193,13 @@ void ioapic_eoi(ioapic_device_t *dev, uint8 vector) {
 }
 
 /* =========================================================================
- * 3. 全局 GSI 寻址（直扫 g_irqchip_class 功能类链表，彻底告别 ioapic_info_t）
+ * 3. 全局 GSI 寻址（直扫 g_irqchip_class 功能类链表 + dev_get_drvdata）
  * ========================================================================= */
 
 typedef struct {
     uint32           gsi;     /* 待查找的全局系统中断号 */
     uint8           *out_pin; /* 输出参数：对应的局部引脚号 */
-    ioapic_device_t *matched; /* 命中的 IOAPIC 控制器指针 */
+    ioapic_device_t *matched; /* 命中的 IOAPIC 驱动私有上下文指针 */
 } ioapic_gsi_query_t;
 
 /**
@@ -210,7 +213,8 @@ static int32 ioapic_match_gsi_cb(device_t *dev, void *ctx) {
         return 0;
     }
 
-    ioapic_device_t *ioapic = (ioapic_device_t *)dev->driver_data;
+    /* 直接经基类 dev_get_drvdata 取回驱动私有上下文，无需知道具体总线结构 */
+    ioapic_device_t *ioapic = (ioapic_device_t *)dev_get_drvdata(dev);
     if (ioapic == NULL || ioapic->hw_res == NULL || ioapic->max_intr_entries == 0U) {
         return 0;
     }
@@ -368,7 +372,7 @@ void ioapic_resume_device(ioapic_device_t *dev) {
 static int32 ioapic_resume_cb(device_t *dev, void *ctx) {
     (void)ctx;
     if (dev->driver == &ioapic_driver.drv) {
-        ioapic_resume_device((ioapic_device_t *)dev->driver_data);
+        ioapic_resume_device((ioapic_device_t *)dev_get_drvdata(dev));
     }
     return 0;
 }
@@ -382,7 +386,7 @@ void ioapic_resume(void) {
 }
 
 /* =========================================================================
- * 5. 标准 Platform 驱动生命周期回调（match -> probe -> suspend/resume）
+ * 5. 标准 Platform 驱动生命周期回调（2 层继承 + driver_data 组合）
  * ========================================================================= */
 
 /** 平台总线兼容性匹配表（以 NULL 结尾） */
@@ -392,42 +396,99 @@ static const char8 *const g_ioapic_match_table[] = {
 };
 
 /**
- * @brief Platform 驱动 probe 回调：校验标准 MMIO 资源、重置硬件并挂入 g_irqchip_class
+ * @brief Platform 驱动 probe 回调：映射 MMIO、探测引脚数、分配驱动私有对象并绑定 driver_data
+ *
+ * 相比旧版 3 层继承的核心改进：
+ *   - 仅做一次 to_platform_device(dev)（第 1 层 -> 第 2 层）；
+ *   - 所有硬件探测（io_remap / 读 VER 寄存器）和私有内存分配（ioapic_device_t + shadow_rtes[]）
+ *     全部收拢在驱动 probe 内部，枚举层（ioapic_init.c）零耦合。
  */
 static int32 ioapic_plat_probe(device_t *dev) {
-    platform_device_t *pdev   = CONTAINER_OF(dev, platform_device_t, dev);
-    ioapic_device_t   *ioapic = CONTAINER_OF(pdev, ioapic_device_t, pdev);
+    platform_device_t        *pdev  = to_platform_device(dev);
+    const dev_resource_t     *mmio  = platform_get_resource(pdev, DEV_RES_MMIO, 0U);
+    const ioapic_plat_data_t *pdata = (const ioapic_plat_data_t *)platform_get_platdata(pdev);
 
-    /* 1. 校验平台设备是否已提供合法 MMIO 资源描述与有效映射 */
-    const dev_resource_t *mmio = platform_get_resource(pdev, DEV_RES_MMIO, 0U);
-    if (mmio == NULL || ioapic->hw_res == NULL) {
-        PR_ERROR("[IOAPIC] probe failed: missing MMIO resource on '%s'\n", dev->name);
+    if (mmio == NULL || pdata == NULL || mmio->start == 0ULL) {
+        PR_ERROR("[IOAPIC] probe failed: missing MMIO resource or platform_data on '%s'\n",
+                 dev->name);
         return -1;
     }
 
-    /* 2. 绑定私有上下文指针，供 g_irqchip_class 遍历及 suspend/resume 直接取用 */
-    dev->driver_data = ioapic;
+    /* 1. 建立 4 KB 非缓存 MMIO 映射（IOREGSEL / IOWIN / EOIR 均位于首 4 KB 页内） */
+    uint64           map_size = (mmio->end >= mmio->start) ? (mmio->end - mmio->start + 1ULL) : 4096ULL;
+    ioapic_hw_res_t *hw_res   = (ioapic_hw_res_t *)io_remap(mmio->start, map_size);
+    if (hw_res == NULL) {
+        PR_ERROR("[IOAPIC] probe failed: io_remap failed for '%s' pa=%#lx\n",
+                 dev->name, mmio->start);
+        return -1;
+    }
 
-    /* 3. 纯硬件全引脚安全屏蔽重置 */
+    /* 2. 读取硬件版本寄存器 (0x01)：[7:0]=版本号，[23:16]=MRE（实际引脚总数 - 1） */
+    hw_res->reg_sel    = (uint32)IOAPIC_REG_VER;
+    uint32 ver         = hw_res->reg_win;
+    uint8  version     = (uint8)(ver & 0xFFU);
+    uint16 max_entries = (uint16)(((ver >> 16) & 0xFFU) + 1U);
+
+    /* 3. 单次连续分配纯驱动私有结构体：ioapic_device_t 头部 + shadow_rtes[max_entries] */
+    uint64 total_size = (uint64)sizeof(ioapic_device_t)
+                      + ((uint64)max_entries * (uint64)sizeof(ioapic_rte_t));
+    ioapic_device_t *ioapic = (ioapic_device_t *)kzalloc(total_size);
+    if (ioapic == NULL) {
+        PR_ERROR("[IOAPIC] probe failed: kzalloc(%ld bytes) OOM on '%s'\n",
+                 (int64)total_size, dev->name);
+        /* TODO(vmalloc): 若 vmalloc 提供 io_unmap/vunmap，在此回收 hw_res 虚拟映射防泄漏 */
+        return -1;
+    }
+
+    /* 4. 填充驱动私有运行时状态，并建立反向指针与 driver_data 组合绑定 */
+    ioapic->pdev             = pdev;
+    ioapic->phys_addr        = mmio->start;
+    ioapic->hw_res           = hw_res;
+    ioapic->lock             = 0U;
+    ioapic->id               = pdata->id;
+    ioapic->version          = version;
+    ioapic->max_intr_entries = max_entries;
+    ioapic->gsi_base         = pdata->gsi_base;
+
+    platform_set_drvdata(pdev, ioapic);
+
+    /* 5. 纯硬件全引脚安全屏蔽重置 */
     ioapic_reset_device(ioapic);
 
-    /* 4. 挂入跨总线中断控制器功能类 g_irqchip_class，供全局 GSI 路由查找与 DAG 依赖引用 */
+    /* 6. 挂入跨总线中断控制器功能类 g_irqchip_class，供全局 GSI 路由查找与 DAG 依赖引用 */
     (void)device_attach_class(dev, &g_irqchip_class);
     return 0;
 }
 
 /**
- * @brief Platform 驱动 remove / shutdown 回调：屏蔽所有硬件引脚，杜绝卸载或关机后野中断
+ * @brief Platform 驱动 remove 回调：屏蔽所有硬件引脚并释放 driver_data 私有对象
+ *
+ * 注意：底层 platform_device_t 由 device_core 引用计数独立管理，此处只释放驱动私有内存。
  */
 static void ioapic_plat_remove(device_t *dev) {
-    ioapic_device_t *ioapic = (ioapic_device_t *)dev->driver_data;
+    ioapic_device_t *ioapic = (ioapic_device_t *)dev_get_drvdata(dev);
     if (ioapic == NULL) {
         return;
     }
     for (uint16 pin = 0U; pin < ioapic->max_intr_entries; pin++) {
         ioapic_mask_pin(ioapic, (uint8)pin);
     }
-    dev->driver_data = NULL;
+    /* TODO(vmalloc): 若 vmalloc 提供 io_unmap/vunmap，在此释放 ioapic->hw_res 映射 */
+    dev_set_drvdata(dev, NULL);
+    kfree(ioapic);
+}
+
+/**
+ * @brief Platform 驱动 shutdown 回调：关机/重启前仅静默全部硬件引脚（不释放内存）
+ */
+static void ioapic_plat_shutdown(device_t *dev) {
+    ioapic_device_t *ioapic = (ioapic_device_t *)dev_get_drvdata(dev);
+    if (ioapic == NULL) {
+        return;
+    }
+    for (uint16 pin = 0U; pin < ioapic->max_intr_entries; pin++) {
+        ioapic_mask_pin(ioapic, (uint8)pin);
+    }
 }
 
 /**
@@ -442,7 +503,7 @@ static int32 ioapic_plat_suspend(device_t *dev) {
  * @brief Platform 驱动 resume 回调（由 device_resume_all() 按 DAG 拓扑正序最早唤醒调用）
  */
 static int32 ioapic_plat_resume(device_t *dev) {
-    ioapic_device_t *ioapic = (ioapic_device_t *)dev->driver_data;
+    ioapic_device_t *ioapic = (ioapic_device_t *)dev_get_drvdata(dev);
     if (ioapic == NULL) {
         return -1;
     }
@@ -459,7 +520,7 @@ platform_driver_t ioapic_driver = {
         .remove   = ioapic_plat_remove,
         .suspend  = ioapic_plat_suspend,
         .resume   = ioapic_plat_resume,
-        .shutdown = ioapic_plat_remove
+        .shutdown = ioapic_plat_shutdown
     },
     .match_table = g_ioapic_match_table
 };

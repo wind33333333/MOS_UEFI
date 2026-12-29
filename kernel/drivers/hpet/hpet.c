@@ -2,18 +2,25 @@
 #include "../mm/percpu.h"
 #include "../x64/cpu_registers.h"
 #include "../x64/cpu.h"
-#include "../../include/printk.h"
+#include "../include/printk.h"
+#include "../include/slub.h"
+#include "../include/vmalloc.h"
 
 /**
  * @file hpet.c
- * @brief x86-64 HPET 高精度时钟源、广播时钟事件与标准 platform_driver 实现
+ * @brief x86-64 HPET 高精度时钟源、广播时钟事件与标准 platform_driver 实现（2 层继承 + driver_data 组合）
  *
  * 设计亮点：
- *   1. 全路径并发安全：所有通道操作均使用 spin_lock_irqsave/restore，杜绝持锁期间被同核
+ *   1. 严格的 2 层继承 + driver_data 组合边界：
+ *      - hpet_init.c 仅传递标准 platform_device_t（MMIO 资源 + hpet_plat_data_t）；
+ *      - hpet_plat_probe() 负责 io_remap、校验 period_fs、单次分配 hpet_device_t + timers[]
+ *        及各通道多核广播位图，并通过 platform_set_drvdata() 绑定；
+ *      - hpet_plat_remove() 独立停机并释放全部驱动私有内存，不破坏底层 platform_device_t。
+ *   2. 全路径并发安全：所有通道操作均使用 spin_lock_irqsave/restore，杜绝持锁期间被同核
  *      HPET 中断重入引发自死锁；
- *   2. 三道防线定时器编程引擎：无锁快筛 -> 同/异构时钟源分流（带多控制器防误判校验）
+ *   3. 三道防线定时器编程引擎：无锁快筛 -> 同/异构时钟源分流（带多控制器防误判校验）
  *      -> 64/32 位回绕感知回读补枪（防 NMI/SMI 打断导致错过比较值死等）；
- *   3. 完整融入 device_core：probe() 自动挂入 g_clock_class，且对非 FSB 通道自动建立到
+ *   4. 完整融入 device_core：probe() 自动挂入 g_clock_class，且对非 FSB 通道自动建立到
  *      IOAPIC 的跨总线 DAG 依赖边（保证 S3 唤醒时 IOAPIC 必先于 HPET 恢复）。
  */
 
@@ -133,13 +140,13 @@ void hpet_resume_device(hpet_device_t *dev) {
 static int32 hpet_resume_cb(device_t *dev, void *ctx) {
     (void)ctx;
     if (dev->driver == &hpet_driver.drv) {
-        hpet_resume_device((hpet_device_t *)dev->driver_data);
+        hpet_resume_device((hpet_device_t *)dev_get_drvdata(dev));
     }
     return 0;
 }
 
 /**
- * @brief S3 全局唤醒恢复兼容入口（通过遍历 g_clock_class 恢复全部 HPET 控制器）
+ * @brief S3 全局唤醒恢复兼容入口（通过遍历 g_clock_class + dev_get_drvdata 恢复全部 HPET）
  */
 void hpet_resume(void) {
     (void)device_class_for_each(&g_clock_class, hpet_resume_cb, NULL);
@@ -342,7 +349,7 @@ int32 hpet_interrupt_handler(cpu_registers_t *regs, void *dev_id) {
 }
 
 /* =========================================================================
- * 3. 标准 Platform 驱动生命周期回调（match -> probe -> suspend/resume）
+ * 3. 标准 Platform 驱动生命周期回调（2 层继承 + driver_data 组合）
  * ========================================================================= */
 
 /** 平台总线兼容性匹配表（以 NULL 结尾） */
@@ -352,43 +359,161 @@ static const char8 *const g_hpet_match_table[] = {
 };
 
 /**
- * @brief device_class_for_each 回调：将首个主中断控制器（IOAPIC）与本 HPET 建立 DAG 依赖边
+ * @brief device_class_for_each 回调：将主中断控制器（IOAPIC）与本 HPET 建立 DAG 依赖边
+ *
+ * TODO(irq_core): 待中断子系统为通道 0 分配具体 GSI 后，应改用 ioapic_find_by_gsi(gsi, NULL)
+ *                 精准定位负责该 GSI 的那一颗 IOAPIC，以兼容多路服务器多 IOAPIC 拓扑。
  */
 static int32 hpet_link_irqchip_cb(device_t *irq_dev, void *ctx) {
     device_t *hpet_dev = (device_t *)ctx;
-    /* 建立有向依赖边 (ioapic -> hpet)：S3 唤醒时强制 IOAPIC 先恢复，休眠时 HPET 先停表 */
+    /* 建立有向依赖边 (ioapic -> hpet)：S3 唤醒与关机严格保证 IOAPIC 先恢复、晚静默 */
     (void)device_link_add(irq_dev, hpet_dev, DL_FLAG_PM_ORDER | DL_FLAG_STATELESS);
     return 1;
 }
 
 /**
- * @brief Platform 驱动 probe 回调：重置硬件、挂入 g_clock_class、建 DAG 依赖并注册时钟源
+ * @brief 内部辅助：静默单个 HPET 控制器（关闭主计数器与全部通道硬件中断）
+ */
+static void hpet_silence_hw(hpet_device_t *hpet) {
+    if (hpet == NULL || hpet->hw_regs == NULL) {
+        return;
+    }
+    hpet->hw_regs->general_config = 0ULL;
+    for (uint8 i = 0U; i < hpet->num_timers; i++) {
+        hpet->hw_regs->timers[i].config_cap &= ~HPET_TN_INT_ENB_CNF;
+        hpet->timers[i].is_enabled = FALSE;
+    }
+}
+
+/**
+ * @brief Platform 驱动 probe 回调：映射 MMIO、分配驱动私有对象、重置硬件并接入功能类与 DAG
+ *
+ * 相比旧版 3 层继承的核心改进：
+ *   - 仅通过 to_platform_device(dev) 完成第 1 层 -> 第 2 层转换；
+ *   - 所有 MMIO 映射、周期校验、柔性数组 timers[] 及多核广播位图分配全部归属驱动 probe；
+ *   - 分配完成后经 platform_set_drvdata(pdev, hpet) 挂载，生命周期与平台设备彻底解耦。
  */
 static int32 hpet_plat_probe(device_t *dev) {
-    platform_device_t *pdev = CONTAINER_OF(dev, platform_device_t, dev);
-    hpet_device_t     *hpet = CONTAINER_OF(pdev, hpet_device_t, pdev);
+    platform_device_t      *pdev  = to_platform_device(dev);
+    const dev_resource_t   *mmio  = platform_get_resource(pdev, DEV_RES_MMIO, 0U);
+    const hpet_plat_data_t *pdata = (const hpet_plat_data_t *)platform_get_platdata(pdev);
 
-    /* 1. 校验平台设备是否已提供合法 MMIO 资源与有效映射 */
-    const dev_resource_t *mmio = platform_get_resource(pdev, DEV_RES_MMIO, 0U);
-    if (mmio == NULL || hpet->hw_regs == NULL) {
-        PR_ERROR("[HPET] probe failed: missing MMIO resource on '%s'\n", dev->name);
+    if (mmio == NULL || pdata == NULL || mmio->start == 0ULL) {
+        PR_ERROR("[HPET] probe failed: missing MMIO resource or platform_data on '%s'\n",
+                 dev->name);
         return -1;
     }
 
-    dev->driver_data = hpet;
+    /* 1. 建立 4 KB 非缓存 MMIO 映射 */
+    uint64          map_size = (mmio->end >= mmio->start) ? (mmio->end - mmio->start + 1ULL) : 4096ULL;
+    hpet_hw_regs_t *hw_regs  = (hpet_hw_regs_t *)io_remap(mmio->start, map_size);
+    if (hw_regs == NULL) {
+        PR_ERROR("[HPET] probe failed: io_remap failed for '%s' PA=%#lx\n",
+                 dev->name, mmio->start);
+        return -1;
+    }
 
-    /* 2. 纯硬件安全重置并启动主计数器 */
+    /* 2. 读取全局能力寄存器并严格校验 period_fs（防除零与超规范 100ns 越界） */
+    uint64 cap       = hw_regs->general_cap_id;
+    uint32 period_fs = HPET_CAP_PERIOD_FS(cap);
+    if (period_fs == 0U || (uint64)period_fs > HPET_MAX_PERIOD_FS) {
+        PR_ERROR("[HPET] probe failed: '%s' invalid clock period_fs=%d (cap=%#lx)\n",
+                 dev->name, (int32)period_fs, cap);
+        return -1;
+    }
+
+    uint8 num_timers = HPET_CAP_NUM_TIMERS(cap);
+    if (num_timers > HPET_MAX_TIMERS) {
+        num_timers = HPET_MAX_TIMERS;
+    }
+
+    /*
+     * 2.5 延迟探测检查（DEV_ERR_PROBE_DEFER）：
+     * 若通道 0 不支持 FSB/MSI 直连，则必须依赖 IOAPIC 转发中断；
+     * 若此时 IOAPIC 尚未就绪（例如启动顺序调整导致 hpet_init 先于 ioapic_init），
+     * 提前返回 DEV_ERR_PROBE_DEFER 零泄漏退回，待 IOAPIC probe 成功后由核心层自动重试。
+     */
+    if (num_timers > 0U &&
+        (hw_regs->timers[0].config_cap & HPET_TN_FSB_INT_DEL_CAP) == 0ULL &&
+        g_irqchip_class.dev_count == 0U) {
+        PR_INFO("[HPET] '%s' waiting for irqchip (IOAPIC), deferring probe.\n", dev->name);
+        /* TODO(vmalloc): 若 vmalloc 提供 io_unmap/vunmap，在此释放 hw_regs 映射 */
+        return DEV_ERR_PROBE_DEFER;
+    }
+
+    /* 3. 单次连续分配纯驱动私有结构体：hpet_device_t 头部 + 尾部柔性数组 timers[num_timers] */
+    uint64 total_size = (uint64)sizeof(hpet_device_t)
+                      + ((uint64)num_timers * (uint64)sizeof(hpet_timer_t));
+    hpet_device_t *hpet = (hpet_device_t *)kzalloc(total_size);
+    if (hpet == NULL) {
+        PR_ERROR("[HPET] probe failed: kzalloc(%ld bytes) OOM on '%s'\n",
+                 (int64)total_size, dev->name);
+        /* TODO(vmalloc): 若 vmalloc 提供 io_unmap/vunmap，在此回收 hw_regs 映射防泄漏 */
+        return -1;
+    }
+
+    /* 4. 填充设备级只读属性（freq_hz 采用四舍五入减少整数截断误差） */
+    hpet->pdev           = pdev;
+    hpet->phys_base_addr = mmio->start;
+    hpet->hw_regs        = hw_regs;
+    hpet->period_fs      = period_fs;
+    hpet->freq_hz        = (HPET_FEMTOSECS_PER_SEC + ((uint64)period_fs / 2ULL)) / (uint64)period_fs;
+    hpet->minimum_tick   = pdata->minimum_tick;
+    hpet->hpet_number    = pdata->hpet_number;
+    hpet->revision_id    = HPET_CAP_REV_ID(cap);
+    hpet->supports_64bit = ((cap & HPET_CAP_COUNT_SIZE_64) != 0ULL) ? TRUE : FALSE;
+    hpet->legacy_routing = ((cap & HPET_CAP_LEG_RT_CAP) != 0ULL) ? TRUE : FALSE;
+    hpet->num_timers     = num_timers;
+    hpet->lock           = 0U;
+
+    /* 5. 按系统可能核数（突破 64 核上限）为每个通道分配动态广播位图并初始化空仓哨兵 */
+    uint32 nr_cpus       = (cpu_info.nr_possible_cpus > 0U) ? cpu_info.nr_possible_cpus : 1U;
+    uint32 bc_mask_words = (uint32)(((uint64)nr_cpus + 63ULL) >> 6);
+
+    for (uint8 i = 0U; i < num_timers; i++) {
+        hpet_timer_t *timer     = &hpet->timers[i];
+        uint64        timer_cap = hw_regs->timers[i].config_cap;
+
+        timer->dev                = hpet;
+        timer->id                 = i;
+        timer->is_present         = TRUE;
+        timer->supports_periodic  = ((timer_cap & HPET_TN_PER_INT_CAP) != 0ULL) ? TRUE : FALSE;
+        timer->supports_64bit     = ((timer_cap & HPET_TN_SIZE_CAP_64) != 0ULL) ? TRUE : FALSE;
+        timer->supports_fsb       = ((timer_cap & HPET_TN_FSB_INT_DEL_CAP) != 0ULL) ? TRUE : FALSE;
+        timer->allowed_irq_bitmap = HPET_TN_INT_ROUTE_CAP(timer_cap);
+
+        /* 核心初始化：必须置为 UINT64_MAX，否则首次 set_next_event 会被无锁快筛永久拦截 */
+        timer->programmed_ns      = HPET_PROGRAMMED_NS_NONE;
+        timer->lock               = 0U;
+        timer->is_enabled         = FALSE;
+        timer->is_level_triggered = FALSE; /* 默认边沿触发 */
+
+        timer->bc_cpu_mask = (uint64 *)kzalloc((uint64)bc_mask_words * sizeof(uint64));
+        if (timer->bc_cpu_mask == NULL) {
+            PR_WARN("[HPET] '%s' kzalloc bc_cpu_mask failed for timer %d\n",
+                    dev->name, (int32)i);
+            timer->bc_mask_words = 0U;
+        } else {
+            timer->bc_mask_words = bc_mask_words;
+        }
+        timer->bc_cpu_count = 0U;
+    }
+
+    /* 6. 绑定驱动私有上下文到平台设备基类 driver_data */
+    platform_set_drvdata(pdev, hpet);
+
+    /* 7. 纯硬件安全重置并启动主计数器 */
     hpet_hw_reset(hpet);
 
-    /* 3. 挂入跨总线功能类 g_clock_class */
+    /* 8. 挂入跨总线功能类 g_clock_class */
     (void)device_attach_class(dev, &g_clock_class);
 
-    /* 4. 若通道 0 不支持 FSB/MSI 直连，则依赖 IOAPIC 转发中断，建立 DAG 电源顺序依赖边 */
+    /* 9. 若通道 0 不支持 FSB/MSI 直连，则依赖 IOAPIC 转发中断，建立 DAG 电源顺序依赖边 */
     if (hpet->num_timers > 0U && hpet->timers[0].supports_fsb == FALSE) {
         (void)device_class_for_each(&g_irqchip_class, hpet_link_irqchip_cb, dev);
     }
 
-    /* 5. 将首个有效 HPET 注册为系统全局高精度时钟源（hpet_cs）与通道 0 广播定时器（hpet_ce0） */
+    /* 10. 将首个有效 HPET 注册为系统全局高精度时钟源（hpet_cs）与通道 0 广播定时器（hpet_ce0） */
     if (hpet_cs.priv == NULL) {
         hpet_cs.name    = "hpet";
         hpet_cs.id      = CLOCKSOURCE_ID_HPET;
@@ -426,28 +551,49 @@ static int32 hpet_plat_probe(device_t *dev) {
 }
 
 /**
- * @brief Platform 驱动 remove / shutdown 回调：停止主计数器并屏蔽所有物理通道中断
+ * @brief Platform 驱动 remove 回调：停机并释放全部驱动私有内存（不破坏底层 platform_device_t）
  */
 static void hpet_plat_remove(device_t *dev) {
-    hpet_device_t *hpet = (hpet_device_t *)dev->driver_data;
+    hpet_device_t *hpet = (hpet_device_t *)dev_get_drvdata(dev);
     if (hpet == NULL) {
         return;
     }
-    if (hpet->hw_regs != NULL) {
-        hpet->hw_regs->general_config = 0ULL;
-        for (uint8 i = 0U; i < hpet->num_timers; i++) {
-            hpet->hw_regs->timers[i].config_cap &= ~HPET_TN_INT_ENB_CNF;
-            hpet->timers[i].is_enabled = FALSE;
+
+    hpet_silence_hw(hpet);
+
+    /* 若全局时钟对象正指向本实例，先清空悬空指针 */
+    if (hpet_cs.priv == hpet) {
+        hpet_cs.priv = NULL;
+    }
+    if (hpet->num_timers > 0U && hpet_ce0.priv == &hpet->timers[0]) {
+        hpet_ce0.priv = NULL;
+    }
+
+    /* 释放各通道动态广播位图与驱动私有结构体本身 */
+    for (uint8 i = 0U; i < hpet->num_timers; i++) {
+        if (hpet->timers[i].bc_cpu_mask != NULL) {
+            kfree(hpet->timers[i].bc_cpu_mask);
+            hpet->timers[i].bc_cpu_mask = NULL;
         }
     }
-    dev->driver_data = NULL;
+
+    /* TODO(vmalloc): 若 vmalloc 提供 io_unmap/vunmap，在此释放 hpet->hw_regs 映射 */
+    dev_set_drvdata(dev, NULL);
+    kfree(hpet);
+}
+
+/**
+ * @brief Platform 驱动 shutdown 回调：关机/重启前仅停表静默（不释放内存）
+ */
+static void hpet_plat_shutdown(device_t *dev) {
+    hpet_silence_hw((hpet_device_t *)dev_get_drvdata(dev));
 }
 
 /**
  * @brief Platform 驱动 suspend 回调：S3 休眠前关闭 HPET 主计数器
  */
 static int32 hpet_plat_suspend(device_t *dev) {
-    hpet_device_t *hpet = (hpet_device_t *)dev->driver_data;
+    hpet_device_t *hpet = (hpet_device_t *)dev_get_drvdata(dev);
     if (hpet != NULL && hpet->hw_regs != NULL) {
         hpet->hw_regs->general_config = 0ULL;
     }
@@ -458,7 +604,7 @@ static int32 hpet_plat_suspend(device_t *dev) {
  * @brief Platform 驱动 resume 回调（由 device_resume_all() 按 DAG 拓扑序在 IOAPIC 之后调用）
  */
 static int32 hpet_plat_resume(device_t *dev) {
-    hpet_device_t *hpet = (hpet_device_t *)dev->driver_data;
+    hpet_device_t *hpet = (hpet_device_t *)dev_get_drvdata(dev);
     if (hpet == NULL) {
         return -1;
     }
@@ -475,7 +621,7 @@ platform_driver_t hpet_driver = {
         .remove   = hpet_plat_remove,
         .suspend  = hpet_plat_suspend,
         .resume   = hpet_plat_resume,
-        .shutdown = hpet_plat_remove
+        .shutdown = hpet_plat_shutdown
     },
     .match_table = g_hpet_match_table
 };
