@@ -44,6 +44,56 @@ device_class_t g_input_class   = { .name = "input"   };
  * 2. 设备模型子系统总初始化入口
  * ========================================================================= */
 
+device_core_mgr_t g_dev_core;
+
+/* =========================================================================
+ * 2. 核心表初始化与根节点获取
+ * ========================================================================= */
+
+/**
+ * @brief 初始化全局设备树虚拟根节点与各类全局哨兵链表（零动态分配）
+ */
+static void device_core_setup(void) {
+
+    g_dev_core.lock  = 0U;
+    g_dev_core.dag_link_count = 0U;
+    g_dev_core.next_device_id = 1U;
+
+    g_dev_core.defer_running    = FALSE;
+    g_dev_core.defer_progressed = FALSE;
+
+    list_head_init(&g_dev_core.bus_list);
+    list_head_init(&g_dev_core.class_list);
+    list_head_init(&g_dev_core.device_all_list);
+    list_head_init(&g_dev_core.deferred_probe_list);
+
+    /* 构造常驻虚拟根节点 root（不归属任何总线，永不注销、永不释放） */
+    asm_strscpy(g_dev_core.root_device.name, "root", DEVICE_NAME_MAX);
+    g_dev_core.root_device.id           = 0U;
+    g_dev_core.root_device.state        = DEV_STATE_REGISTERED;
+    g_dev_core.root_device.pm_mark      = 0U;
+    g_dev_core.root_device.lock         = 0U;
+    g_dev_core.root_device.ref_count    = 1U;
+    g_dev_core.root_device.parent       = NULL;
+    g_dev_core.root_device.bus          = NULL;
+    g_dev_core.root_device.driver       = NULL;
+    g_dev_core.root_device.dev_class    = NULL;
+    g_dev_core.root_device.numa_node    = DEV_NUMA_NONE;
+    g_dev_core.root_device.iommu_domain = NULL;
+    g_dev_core.root_device.driver_data  = NULL;
+    g_dev_core.root_device.release      = NULL;
+
+    list_head_init(&g_dev_core.root_device.children);
+    list_head_init(&g_dev_core.root_device.sibling);
+    list_head_init(&g_dev_core.root_device.bus_node);
+    list_head_init(&g_dev_core.root_device.class_node);
+    list_head_init(&g_dev_core.root_device.links_to_suppliers);
+    list_head_init(&g_dev_core.root_device.links_to_consumers);
+    list_head_init(&g_dev_core.root_device.all_node);
+    list_head_init(&g_dev_core.root_device.deferred_node);
+
+}
+
 /**
  * @brief 初始化全局设备树、内置 platform_bus 与 5 个核心跨总线功能设备类
  *

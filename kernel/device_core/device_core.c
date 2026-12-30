@@ -12,122 +12,35 @@
  *   2. 严格遵守“持锁摘游标 -> device_get() 保活 -> 放锁执行外部回调 -> device_put()”模式，
  *      彻底杜绝驱动 probe()/remove() 内部嵌套注册/注销子设备引发的自死锁。
  *   3. 全局电源管理采用双路径自适应设计：
- *      - g_dag_link_count == 0 时走免递归 O(N) 线性链表快路径（零栈深度风险）；
- *      - g_dag_link_count >  0 时自动切换三色标记 DFS 拓扑排序，同时满足树父子序与 DAG 依赖序。
+ *      - g_dev_core.dag_link_count == 0 时走免递归 O(N) 线性链表快路径（零栈深度风险）；
+ *      - g_dev_core.dag_link_count >  0 时自动切换三色标记 DFS 拓扑排序，同时满足树父子序与 DAG 依赖序。
  *   4. 对齐 Linux drivers/base/dd.c：probe() 失败或 remove() 解绑完成后，核心层自动清空
  *      dev->driver_data，保证“物理总线设备”与“驱动私有状态”生命周期严格解耦且无悬空指针。
  */
 
-/* =========================================================================
- * 1. 全局核心静态状态
- * ========================================================================= */
 
-/** 全局树结构锁：保护 g_bus_list、g_class_list、g_device_all_list、children/sibling 与 DAG 边 */
-static uint32      g_dev_tree_lock   = 0U;
-
-/** 全局已注册总线哨兵链表头（串联 bus_t.bus_node） */
-static list_head_t g_bus_list;
-
-/** 全局已注册功能设备类哨兵链表头（串联 device_class_t.class_node） */
-static list_head_t g_class_list;
-
-/**
- * 全局设备注册拓扑序哨兵链表头（串联 device_t.all_node）
- * 不变式：由于注册子设备前父设备必已入链，因此从头到尾严格满足“父先于子”，
- *         从尾到头严格满足“子先于父”（类似 Linux 电源管理 dpm_list）。
- */
-static list_head_t g_device_all_list;
-
-/** 当前活跃的跨总线 DAG 依赖边总数（为 0 时 S3 休眠/唤醒直接走免递归快路径） */
-static uint32      g_dag_link_count  = 0U;
-
-/** 全局唯一设备 ID 分配器（0 保留给虚拟根节点 g_root_device，普通设备从 1 起递增） */
-static uint32      g_next_device_id  = 1U;
-
-/** 全局设备树虚拟根节点（所有未指定父节点的顶层平台/主桥设备均挂于其下） */
-static device_t    g_root_device;
-
-/** 全局延迟探测队列（串联返回 DEV_ERR_PROBE_DEFER 的 device_t.deferred_node） */
-static list_head_t g_deferred_probe_list;
-
-/** 延迟探测队列防重入标志（由 g_dev_tree_lock 保护，避免嵌套 probe 导致递归爆栈） */
-static boolean     g_defer_running      = FALSE;
-
-/** 标记本轮是否有新设备成功绑定，供固定点迭代判断是否继续重试延迟队列 */
-static boolean     g_defer_progressed   = FALSE;
-
-/** 防重入初始化标志 */
-static boolean     g_device_core_inited = FALSE;
+/** 全局唯一设备核心控制块（集中管理锁、四大视图总表、DAG 计数、延迟探测队列与虚拟根节点） */
+device_core_mgr_t g_dev_core = {
+    .lock             = 0U,
+    .defer_running    = FALSE,
+    .defer_progressed = FALSE,
+    .dag_link_count   = 0U,
+    .next_device_id   = 1U
+};
 
 /* 前向声明：供 device_bind_driver 与延迟探测引擎互调 */
 static void device_try_attach_driver(device_t *dev);
 
 
-
-/* =========================================================================
- * 3. 核心表初始化与根节点获取
- * ========================================================================= */
-
 /**
- * @brief 初始化全局设备树虚拟根节点与各类全局哨兵链表（零动态分配）
- */
-void device_core_setup(void) {
-    if (g_device_core_inited == TRUE) {
-        return;
-    }
-
-    g_dev_tree_lock  = 0U;
-    g_dag_link_count = 0U;
-    g_next_device_id = 1U;
-
-    g_defer_running    = FALSE;
-    g_defer_progressed = FALSE;
-
-    list_head_init(&g_bus_list);
-    list_head_init(&g_class_list);
-    list_head_init(&g_device_all_list);
-    list_head_init(&g_deferred_probe_list);
-
-    /* 构造常驻虚拟根节点 root（不归属任何总线，永不注销、永不释放） */
-    asm_strscpy(g_root_device.name, "root", DEVICE_NAME_MAX);
-    g_root_device.id           = 0U;
-    g_root_device.state        = DEV_STATE_REGISTERED;
-    g_root_device.pm_mark      = 0U;
-    g_root_device.lock         = 0U;
-    g_root_device.ref_count    = 1U;
-    g_root_device.parent       = NULL;
-    g_root_device.bus          = NULL;
-    g_root_device.driver       = NULL;
-    g_root_device.dev_class    = NULL;
-    g_root_device.numa_node    = DEV_NUMA_NONE;
-    g_root_device.iommu_domain = NULL;
-    g_root_device.driver_data  = NULL;
-    g_root_device.release      = NULL;
-
-    list_head_init(&g_root_device.children);
-    list_head_init(&g_root_device.sibling);
-    list_head_init(&g_root_device.bus_node);
-    list_head_init(&g_root_device.class_node);
-    list_head_init(&g_root_device.links_to_suppliers);
-    list_head_init(&g_root_device.links_to_consumers);
-    list_head_init(&g_root_device.all_node);
-    list_head_init(&g_root_device.deferred_node);
-
-    g_device_core_inited = TRUE;
-}
-
-/**
- * @brief 获取全局设备树虚拟根节点（若尚未初始化则自动懒初始化）
+ * @brief 获取全局设备树虚拟根节点指针（调用前须确保已完成 device_core_setup）
  */
 device_t *device_get_root(void) {
-    if (g_device_core_inited == FALSE) {
-        device_core_setup();
-    }
-    return &g_root_device;
+    return &g_dev_core.root_device;
 }
 
 /* =========================================================================
- * 4. 原子引用计数管理（防并发热拔出 Use-After-Free）
+ * 3. 原子引用计数管理（防并发热拔出 Use-After-Free）
  * ========================================================================= */
 
 /**
@@ -143,10 +56,10 @@ device_t *device_get(device_t *dev) {
 /**
  * @brief 原子递减设备引用计数；当计数归零时自动回调 dev->release(dev) 析构对象
  *
- * @note  虚拟根节点 g_root_device 永久常驻，直接忽略对其的 put 操作。
+ * @note  虚拟根节点 g_dev_core.root_device 永久常驻，直接忽略对其的 put 操作。
  */
 void device_put(device_t *dev) {
-    if (dev == NULL || dev == &g_root_device) {
+    if (dev == NULL || dev == &g_dev_core.root_device) {
         return;
     }
 
@@ -165,11 +78,11 @@ void device_put(device_t *dev) {
 }
 
 /* =========================================================================
- * 5. 总线管理：注册、按名查找与无锁安全遍历
+ * 4. 总线管理：注册、按名查找与无锁安全遍历
  * ========================================================================= */
 
 /**
- * @brief 注册一条新总线至全局总线总表 g_bus_list
+ * @brief 注册一条新总线至全局总线总表 g_dev_core.bus_list
  *
  * @param bus 待注册总线对象（要求名称非空且全局唯一，生命周期需常驻）
  * @return int32 注册成功返回 0；非法参数或重名返回 -1
@@ -179,18 +92,15 @@ int32 bus_register(bus_t *bus) {
         PR_ERROR("[DEV] bus_register failed: invalid bus or empty name.\n");
         return -1;
     }
-    if (g_device_core_inited == FALSE) {
-        device_core_setup();
-    }
 
     uint64 irq_flags;
-    spin_lock_irqsave(&g_dev_tree_lock, &irq_flags);
+    spin_lock_irqsave(&g_dev_core.lock, &irq_flags);
 
     /* 禁止重复注册同名总线 */
-    LIST_FOR_EACH(pos, &g_bus_list) {
+    LIST_FOR_EACH(pos, &g_dev_core.bus_list) {
         bus_t *existing = CONTAINER_OF(pos, bus_t, bus_node);
         if (asm_str_equal(existing->name, bus->name) == TRUE) {
-            spin_unlock_irqrestore(&g_dev_tree_lock, irq_flags);
+            spin_unlock_irqrestore(&g_dev_core.lock, irq_flags);
             PR_ERROR("[DEV] bus_register duplicate bus name '%s'.\n", bus->name);
             return -1;
         }
@@ -204,9 +114,9 @@ int32 bus_register(bus_t *bus) {
     list_head_init(&bus->drivers);
     list_head_init(&bus->bus_node);
 
-    list_add_tail(&bus->bus_node, &g_bus_list);
+    list_add_tail(&bus->bus_node, &g_dev_core.bus_list);
 
-    spin_unlock_irqrestore(&g_dev_tree_lock, irq_flags);
+    spin_unlock_irqrestore(&g_dev_core.lock, irq_flags);
     PR_INFO("[DEV] Bus '%s' registered.\n", bus->name);
     return 0;
 }
@@ -215,37 +125,25 @@ int32 bus_register(bus_t *bus) {
  * @brief 按总线名称查找已注册的 bus_t 指针
  */
 bus_t *bus_find_by_name(const char8 *name) {
-    if (name == NULL || g_device_core_inited == FALSE) {
+    if (name == NULL) {
         return NULL;
     }
 
     uint64 irq_flags;
-    spin_lock_irqsave(&g_dev_tree_lock, &irq_flags);
+    spin_lock_irqsave(&g_dev_core.lock, &irq_flags);
 
-    LIST_FOR_EACH(pos, &g_bus_list) {
+    LIST_FOR_EACH(pos, &g_dev_core.bus_list) {
         bus_t *bus = CONTAINER_OF(pos, bus_t, bus_node);
         if (asm_str_equal(bus->name, name) == TRUE) {
-            spin_unlock_irqrestore(&g_dev_tree_lock, irq_flags);
+            spin_unlock_irqrestore(&g_dev_core.lock, irq_flags);
             return bus;
         }
     }
 
-    spin_unlock_irqrestore(&g_dev_tree_lock, irq_flags);
+    spin_unlock_irqrestore(&g_dev_core.lock, irq_flags);
     return NULL;
 }
 
-/**
- * @brief 遍历指定总线上的全部设备并执行回调函数 fn
- *
- * 并发安全设计：
- *   每次仅在持 bus->lock 下取出当前节点并递增其引用计数（device_get），随后立刻释放
- *   总线锁再调用 fn(dev, ctx)，因此回调内部可以安全执行加锁、注册设备或打印操作。
- *
- * @param bus 目标总线
- * @param fn  回调函数（返回 0 继续遍历；返回非 0 立即中止并将其作为返回值透传）
- * @param ctx 透传给 fn 的自定义上下文指针
- * @return int32 全部遍历完毕返回 0，否则返回 fn 的非 0 返回值
- */
 /**
  * @brief 内部辅助（须持有 bus->lock）：在极少数并发脱链竞态下，按递增 id 找首个未访问设备
  */
@@ -259,6 +157,14 @@ static device_t *bus_find_next_by_id_locked(bus_t *bus, uint32 last_id) {
     return NULL;
 }
 
+/**
+ * @brief 遍历指定总线上的全部设备并执行回调函数 fn（双节点引用保活防并发断链）
+ *
+ * @param bus 目标总线
+ * @param fn  回调函数（返回 0 继续遍历；返回非 0 立即中止并将其作为返回值透传）
+ * @param ctx 透传给 fn 的自定义上下文指针
+ * @return int32 全部遍历完毕返回 0，否则返回 fn 的非 0 返回值
+ */
 int32 bus_for_each_device(bus_t *bus, int32 (*fn)(device_t *dev, void *ctx), void *ctx) {
     if (bus == NULL || fn == NULL) {
         return -1;
@@ -327,7 +233,7 @@ int32 bus_for_each_device(bus_t *bus, int32 (*fn)(device_t *dev, void *ctx), voi
 }
 
 /* =========================================================================
- * 6. 跨总线功能设备类（device_class_t）：注册、挂载、摘除与无锁遍历
+ * 5. 跨总线功能设备类（device_class_t）：注册、挂载、摘除与无锁遍历
  * ========================================================================= */
 
 /**
@@ -338,17 +244,14 @@ int32 device_class_register(device_class_t *cls) {
         PR_ERROR("[DEV] device_class_register failed: invalid class.\n");
         return -1;
     }
-    if (g_device_core_inited == FALSE) {
-        device_core_setup();
-    }
 
     uint64 irq_flags;
-    spin_lock_irqsave(&g_dev_tree_lock, &irq_flags);
+    spin_lock_irqsave(&g_dev_core.lock, &irq_flags);
 
-    LIST_FOR_EACH(pos, &g_class_list) {
+    LIST_FOR_EACH(pos, &g_dev_core.class_list) {
         device_class_t *existing = CONTAINER_OF(pos, device_class_t, class_node);
         if (asm_str_equal(existing->name, cls->name) == TRUE) {
-            spin_unlock_irqrestore(&g_dev_tree_lock, irq_flags);
+            spin_unlock_irqrestore(&g_dev_core.lock, irq_flags);
             PR_ERROR("[DEV] device_class_register duplicate class '%s'.\n", cls->name);
             return -1;
         }
@@ -359,9 +262,9 @@ int32 device_class_register(device_class_t *cls) {
     list_head_init(&cls->devices);
     list_head_init(&cls->class_node);
 
-    list_add_tail(&cls->class_node, &g_class_list);
+    list_add_tail(&cls->class_node, &g_dev_core.class_list);
 
-    spin_unlock_irqrestore(&g_dev_tree_lock, irq_flags);
+    spin_unlock_irqrestore(&g_dev_core.lock, irq_flags);
     PR_INFO("[DEV] Class '%s' registered.\n", cls->name);
     return 0;
 }
@@ -370,22 +273,22 @@ int32 device_class_register(device_class_t *cls) {
  * @brief 按名称查找已注册的跨总线功能类
  */
 device_class_t *device_class_find_by_name(const char8 *name) {
-    if (name == NULL || g_device_core_inited == FALSE) {
+    if (name == NULL) {
         return NULL;
     }
 
     uint64 irq_flags;
-    spin_lock_irqsave(&g_dev_tree_lock, &irq_flags);
+    spin_lock_irqsave(&g_dev_core.lock, &irq_flags);
 
-    LIST_FOR_EACH(pos, &g_class_list) {
+    LIST_FOR_EACH(pos, &g_dev_core.class_list) {
         device_class_t *cls = CONTAINER_OF(pos, device_class_t, class_node);
         if (asm_str_equal(cls->name, name) == TRUE) {
-            spin_unlock_irqrestore(&g_dev_tree_lock, irq_flags);
+            spin_unlock_irqrestore(&g_dev_core.lock, irq_flags);
             return cls;
         }
     }
 
-    spin_unlock_irqrestore(&g_dev_tree_lock, irq_flags);
+    spin_unlock_irqrestore(&g_dev_core.lock, irq_flags);
     return NULL;
 }
 
@@ -473,9 +376,6 @@ void device_detach_class(device_t *dev) {
 }
 
 /**
- * @brief 无锁安全遍历指定跨总线功能类下的全部设备
- */
-/**
  * @brief 内部辅助（须持有 cls->lock）：并发脱链竞态下按递增 id 找首个未访问设备
  */
 static device_t *class_find_next_by_id_locked(device_class_t *cls, uint32 last_id) {
@@ -488,6 +388,9 @@ static device_t *class_find_next_by_id_locked(device_class_t *cls, uint32 last_i
     return NULL;
 }
 
+/**
+ * @brief 无锁安全遍历指定跨总线功能类下的全部设备（双节点引用保活防并发断链）
+ */
 int32 device_class_for_each(device_class_t *cls, int32 (*fn)(device_t *dev, void *ctx), void *ctx) {
     if (cls == NULL || fn == NULL) {
         return -1;
@@ -549,11 +452,11 @@ int32 device_class_for_each(device_class_t *cls, int32 (*fn)(device_t *dev, void
 }
 
 /* =========================================================================
- * 7. 轻量级跨总线依赖边（DAG）：成环检测、建立、删除与自动回收
+ * 6. 轻量级跨总线依赖边（DAG）：成环检测、建立、删除与自动回收
  * ========================================================================= */
 
 /**
- * @brief 内部辅助（调用前必须已持有 g_dev_tree_lock）：判断从 start 能否沿下游到达 target
+ * @brief 内部辅助（调用前必须已持有 g_dev_core.lock）：判断从 start 能否沿下游到达 target
  *
  * 搜索范围同时覆盖“物理树子节点（children）”和“DAG 下游消费者（links_to_consumers）”。
  * 当准备添加新边 (supplier -> consumer) 时，调用 dev_dag_reaches_locked(consumer, supplier, 0)：
@@ -592,7 +495,7 @@ static boolean dev_dag_reaches_locked(device_t *start, device_t *target, uint32 
  *   - S3 唤醒时保证 supplier 先于 consumer 唤醒。
  *
  * 并发与内存安全：
- *   先在锁外预分配 device_link_t，持 g_dev_tree_lock 完成查重与成环检测；
+ *   先在锁外预分配 device_link_t，持 g_dev_core.lock 完成查重与成环检测；
  *   若重复或成环则放锁后立即 kfree 释放，绝不在自旋锁临界区内调用分配/释放器。
  */
 device_link_t *device_link_add(device_t *supplier, device_t *consumer, uint32 flags) {
@@ -608,14 +511,14 @@ device_link_t *device_link_add(device_t *supplier, device_t *consumer, uint32 fl
     }
 
     uint64 irq_flags;
-    spin_lock_irqsave(&g_dev_tree_lock, &irq_flags);
+    spin_lock_irqsave(&g_dev_core.lock, &irq_flags);
 
     /* 1. 查重：若已存在同向边，直接按位合并标志并复用旧边 */
     LIST_FOR_EACH(pos, &consumer->links_to_suppliers) {
         device_link_t *existing = CONTAINER_OF(pos, device_link_t, consumer_node);
         if (existing->supplier == supplier) {
             existing->flags |= flags;
-            spin_unlock_irqrestore(&g_dev_tree_lock, irq_flags);
+            spin_unlock_irqrestore(&g_dev_core.lock, irq_flags);
             kfree(link);
             return existing;
         }
@@ -623,7 +526,7 @@ device_link_t *device_link_add(device_t *supplier, device_t *consumer, uint32 fl
 
     /* 2. 成环检测：严格维护“树 + 依赖边”的有向无环图（DAG）不变式 */
     if (dev_dag_reaches_locked(consumer, supplier, 0U) == TRUE) {
-        spin_unlock_irqrestore(&g_dev_tree_lock, irq_flags);
+        spin_unlock_irqrestore(&g_dev_core.lock, irq_flags);
         kfree(link);
         PR_ERROR("[DEV] device_link_add rejected: cycle detected (%s -> %s).\n",
                  supplier->name, consumer->name);
@@ -639,9 +542,9 @@ device_link_t *device_link_add(device_t *supplier, device_t *consumer, uint32 fl
     list_head_init(&link->consumer_node);
     list_add_tail(&link->supplier_node, &supplier->links_to_consumers);
     list_add_tail(&link->consumer_node, &consumer->links_to_suppliers);
-    g_dag_link_count++;
+    g_dev_core.dag_link_count++;
 
-    spin_unlock_irqrestore(&g_dev_tree_lock, irq_flags);
+    spin_unlock_irqrestore(&g_dev_core.lock, irq_flags);
 
     PR_INFO("[DEV] DAG link added: supplier '%s' -> consumer '%s'\n",
             supplier->name, consumer->name);
@@ -649,15 +552,15 @@ device_link_t *device_link_add(device_t *supplier, device_t *consumer, uint32 fl
 }
 
 /**
- * @brief 内部辅助（须持有 g_dev_tree_lock）：将单条边从两端设备的依赖链表摘除
+ * @brief 内部辅助（须持有 g_dev_core.lock）：将单条边从两端设备的依赖链表摘除
  */
 static void device_link_unlink_locked(device_link_t *link) {
     list_del(&link->supplier_node);
     list_del(&link->consumer_node);
     list_head_init(&link->supplier_node);
     list_head_init(&link->consumer_node);
-    if (g_dag_link_count > 0U) {
-        g_dag_link_count--;
+    if (g_dev_core.dag_link_count > 0U) {
+        g_dev_core.dag_link_count--;
     }
 }
 
@@ -673,13 +576,13 @@ void device_link_del(device_link_t *link) {
     device_t *sup = NULL;
     device_t *con = NULL;
 
-    spin_lock_irqsave(&g_dev_tree_lock, &irq_flags);
+    spin_lock_irqsave(&g_dev_core.lock, &irq_flags);
     sup = link->supplier;
     con = link->consumer;
     link->supplier = NULL;
     link->consumer = NULL;
     device_link_unlink_locked(link);
-    spin_unlock_irqrestore(&g_dev_tree_lock, irq_flags);
+    spin_unlock_irqrestore(&g_dev_core.lock, irq_flags);
 
     /* 在锁外归还引用并释放内存，防止 release 回调在锁内重入 */
     device_put(sup);
@@ -697,7 +600,7 @@ static void device_links_cleanup_for(device_t *dev) {
         device_t      *con    = NULL;
         uint64         irq_flags;
 
-        spin_lock_irqsave(&g_dev_tree_lock, &irq_flags);
+        spin_lock_irqsave(&g_dev_core.lock, &irq_flags);
         if (!list_empty(&dev->links_to_suppliers)) {
             victim = CONTAINER_OF(dev->links_to_suppliers.next, device_link_t, consumer_node);
         } else if (!list_empty(&dev->links_to_consumers)) {
@@ -711,7 +614,7 @@ static void device_links_cleanup_for(device_t *dev) {
             victim->consumer = NULL;
             device_link_unlink_locked(victim);
         }
-        spin_unlock_irqrestore(&g_dev_tree_lock, irq_flags);
+        spin_unlock_irqrestore(&g_dev_core.lock, irq_flags);
 
         if (victim == NULL) {
             break;
@@ -723,19 +626,11 @@ static void device_links_cleanup_for(device_t *dev) {
 }
 
 /* =========================================================================
- * 8. 内部核心撮合引擎：单设备绑定驱动与解绑驱动
+ * 7. 内部核心撮合引擎：延迟探测队列、单设备绑定与解绑
  * ========================================================================= */
 
 /**
- * @brief 尝试将驱动 drv 绑定到设备 dev（调用方绝对不可持有任何全局锁或总线锁）
- *
- * 执行流程：
- *   1. 持单设备锁原子占位（dev->driver = drv），阻止并发双绑；
- *   2. 释放锁后调用总线 probe 包装钩子或 drv->probe(dev)；
- *   3. 成功则置态 DEV_STATE_BOUND，失败则清零 dev->driver 回滚至 DEV_STATE_REGISTERED。
- */
-/**
- * @brief 内部辅助（须持有 g_dev_tree_lock）：将设备从全局延迟探测队列摘除
+ * @brief 内部辅助（须持有 g_dev_core.lock）：将设备从全局延迟探测队列摘除
  */
 static void device_deferred_probe_remove_locked(device_t *dev) {
     if (dev != NULL && !list_empty(&dev->deferred_node)) {
@@ -752,11 +647,11 @@ static void device_deferred_probe_add(device_t *dev) {
         return;
     }
     uint64 irq_flags;
-    spin_lock_irqsave(&g_dev_tree_lock, &irq_flags);
+    spin_lock_irqsave(&g_dev_core.lock, &irq_flags);
     if (dev->state == DEV_STATE_REGISTERED && list_empty(&dev->deferred_node)) {
-        list_add_tail(&dev->deferred_node, &g_deferred_probe_list);
+        list_add_tail(&dev->deferred_node, &g_dev_core.deferred_probe_list);
     }
-    spin_unlock_irqrestore(&g_dev_tree_lock, irq_flags);
+    spin_unlock_irqrestore(&g_dev_core.lock, irq_flags);
 }
 
 /**
@@ -764,44 +659,40 @@ static void device_deferred_probe_add(device_t *dev) {
  *
  * 原理：
  *   每当任意新设备 probe 成功，可能解锁了延迟队列中某些下游设备的上游依赖（如 IOAPIC / IOMMU）。
- *   本函数将当前 g_deferred_probe_list 整体摘出到局部栈链表 retry_list 逐个重探；
+ *   本函数将当前 g_dev_core.deferred_probe_list 整体摘出到局部栈链表 retry_list 逐个重探；
  *   若本轮至少有 1 个设备新绑定成功且队列非空，则自动推进下一轮，直至无新进展为止。
  */
 void device_trigger_deferred_probes(void) {
-    if (g_device_core_inited == FALSE) {
-        return;
-    }
-
     uint64 irq_flags;
-    spin_lock_irqsave(&g_dev_tree_lock, &irq_flags);
-    if (g_defer_running == TRUE) {
+    spin_lock_irqsave(&g_dev_core.lock, &irq_flags);
+    if (g_dev_core.defer_running == TRUE) {
         /* 已有外层正在跑延迟队列：只需置进展标志，由外层固定点循环顺带复扫 */
-        g_defer_progressed = TRUE;
-        spin_unlock_irqrestore(&g_dev_tree_lock, irq_flags);
+        g_dev_core.defer_progressed = TRUE;
+        spin_unlock_irqrestore(&g_dev_core.lock, irq_flags);
         return;
     }
-    if (list_empty(&g_deferred_probe_list)) {
-        spin_unlock_irqrestore(&g_dev_tree_lock, irq_flags);
+    if (list_empty(&g_dev_core.deferred_probe_list)) {
+        spin_unlock_irqrestore(&g_dev_core.lock, irq_flags);
         return;
     }
-    g_defer_running = TRUE;
+    g_dev_core.defer_running = TRUE;
 
     for (;;) {
         list_head_t retry_list;
         list_head_init(&retry_list);
-        g_defer_progressed = FALSE;
+        g_dev_core.defer_progressed = FALSE;
 
         /* 将当前待重试设备转移到局部链表，并统一 device_get() 保活 */
-        while (!list_empty(&g_deferred_probe_list)) {
-            list_head_t *node = g_deferred_probe_list.next;
+        while (!list_empty(&g_dev_core.deferred_probe_list)) {
+            list_head_t *node = g_dev_core.deferred_probe_list.next;
             device_t    *dev  = CONTAINER_OF(node, device_t, deferred_node);
             list_del(node);
             list_add_tail(node, &retry_list);
             device_get(dev);
         }
-        spin_unlock_irqrestore(&g_dev_tree_lock, irq_flags);
+        spin_unlock_irqrestore(&g_dev_core.lock, irq_flags);
 
-        /* 锁外逐个重新撮合绑定（若仍缺依赖会再次被放回 g_deferred_probe_list） */
+        /* 锁外逐个重新撮合绑定（若仍缺依赖会再次被放回 g_dev_core.deferred_probe_list） */
         while (!list_empty(&retry_list)) {
             list_head_t *node = retry_list.next;
             device_t    *dev  = CONTAINER_OF(node, device_t, deferred_node);
@@ -814,16 +705,25 @@ void device_trigger_deferred_probes(void) {
             device_put(dev);
         }
 
-        spin_lock_irqsave(&g_dev_tree_lock, &irq_flags);
-        if (g_defer_progressed == FALSE || list_empty(&g_deferred_probe_list)) {
+        spin_lock_irqsave(&g_dev_core.lock, &irq_flags);
+        if (g_dev_core.defer_progressed == FALSE || list_empty(&g_dev_core.deferred_probe_list)) {
             break;
         }
     }
 
-    g_defer_running = FALSE;
-    spin_unlock_irqrestore(&g_dev_tree_lock, irq_flags);
+    g_dev_core.defer_running = FALSE;
+    spin_unlock_irqrestore(&g_dev_core.lock, irq_flags);
 }
 
+/**
+ * @brief 尝试将驱动 drv 绑定到设备 dev（调用方绝对不可持有任何全局锁或总线锁）
+ *
+ * 执行流程：
+ *   1. 持单设备锁原子占位（dev->driver = drv），阻止并发双绑；
+ *   2. 释放锁后调用总线 probe 包装钩子或 drv->probe(dev)；
+ *   3. 成功则置态 DEV_STATE_BOUND 并唤醒延迟探测队列；
+ *   4. 失败则清零 dev->driver 与 dev->driver_data，若返回 DEV_ERR_PROBE_DEFER 则入延迟队列。
+ */
 static int32 device_bind_driver(device_t *dev, driver_t *drv) {
     if (dev == NULL || drv == NULL || dev->bus == NULL) {
         return -1;
@@ -847,13 +747,13 @@ static int32 device_bind_driver(device_t *dev, driver_t *drv) {
 
     if (ret == 0) {
         uint64 dev_flags;
-        spin_lock_irqsave(&g_dev_tree_lock, &irq_flags);
+        spin_lock_irqsave(&g_dev_core.lock, &irq_flags);
         device_deferred_probe_remove_locked(dev);
-        g_defer_progressed = TRUE;
-        spin_lock_irqsave(&dev->lock, &dev_flags); /* 严格遵循 g_dev_tree_lock > dev->lock */
+        g_dev_core.defer_progressed = TRUE;
+        spin_lock_irqsave(&dev->lock, &dev_flags); /* 严格遵循 g_dev_core.lock > dev->lock */
         dev->state = DEV_STATE_BOUND;
         spin_unlock_irqrestore(&dev->lock, dev_flags);
-        spin_unlock_irqrestore(&g_dev_tree_lock, irq_flags);
+        spin_unlock_irqrestore(&g_dev_core.lock, irq_flags);
 
         PR_INFO("[DEV] Bound '%s' (id=%d) <-> driver '%s' on bus '%s'\n",
                 dev->name, (int32)dev->id, drv->name, dev->bus->name);
@@ -969,7 +869,7 @@ static void device_try_attach_driver(device_t *dev) {
 }
 
 /* =========================================================================
- * 9. 设备与驱动的注册 / 级联注销公开接口
+ * 8. 设备与驱动的注册 / 级联注销公开接口
  * ========================================================================= */
 
 /**
@@ -1018,42 +918,39 @@ int32 device_register(device_t *dev) {
         PR_ERROR("[DEV] device_register failed: invalid device or empty name.\n");
         return -1;
     }
-    if (g_device_core_inited == FALSE) {
-        device_core_setup();
-    }
 
-    device_t *parent = (dev->parent != NULL) ? dev->parent : &g_root_device;
+    device_t *parent = (dev->parent != NULL) ? dev->parent : &g_dev_core.root_device;
     uint64    irq_flags;
 
-    /* 1. 挂入纵向物理树（parent->children）与全局拓扑序链表（g_device_all_list） */
-    spin_lock_irqsave(&g_dev_tree_lock, &irq_flags);
+    /* 1. 挂入纵向物理树（parent->children）与全局拓扑序链表（g_dev_core.device_all_list） */
+    spin_lock_irqsave(&g_dev_core.lock, &irq_flags);
 
     if (dev->state != DEV_STATE_UNREGISTERED) {
-        spin_unlock_irqrestore(&g_dev_tree_lock, irq_flags);
+        spin_unlock_irqrestore(&g_dev_core.lock, irq_flags);
         PR_WARN("[DEV] device_register ignored: '%s' already registered.\n", dev->name);
         return -1;
     }
-    if (parent != &g_root_device &&
+    if (parent != &g_dev_core.root_device &&
         (parent->state == DEV_STATE_UNREGISTERED || parent->state == DEV_STATE_REMOVING)) {
-        spin_unlock_irqrestore(&g_dev_tree_lock, irq_flags);
+        spin_unlock_irqrestore(&g_dev_core.lock, irq_flags);
         PR_ERROR("[DEV] device_register failed: parent '%s' inactive.\n", parent->name);
         return -1;
     }
 
-    dev->id     = g_next_device_id++;
+    dev->id     = g_dev_core.next_device_id++;
     dev->parent = parent;
     dev->state  = DEV_STATE_REGISTERED;
 
     /* 子设备存活期间持有父节点引用，防止父桥在子设备卸载前被提前释放 */
-    if (parent != &g_root_device) {
+    if (parent != &g_dev_core.root_device) {
         device_get(parent);
     }
 
     list_add_tail(&dev->sibling, &parent->children);
     /* 尾插全局序链表：父节点必然早已入链，因此天然维持“父先于子”顺序 */
-    list_add_tail(&dev->all_node, &g_device_all_list);
+    list_add_tail(&dev->all_node, &g_dev_core.device_all_list);
 
-    spin_unlock_irqrestore(&g_dev_tree_lock, irq_flags);
+    spin_unlock_irqrestore(&g_dev_core.lock, irq_flags);
 
     /* 2. 挂入所属总线的横向设备链表 */
     if (dev->bus != NULL) {
@@ -1072,7 +969,7 @@ int32 device_register(device_t *dev) {
  * @brief 注销设备（安全级联卸载全部子设备、清理 DAG 边、解绑驱动并释放初始引用）
  */
 void device_unregister(device_t *dev) {
-    if (dev == NULL || dev == &g_root_device) {
+    if (dev == NULL || dev == &g_dev_core.root_device) {
         return;
     }
 
@@ -1080,32 +977,32 @@ void device_unregister(device_t *dev) {
     uint64 dev_flags;
 
     /*
-     * 1. 按全局锁序（g_dev_tree_lock > dev->lock）原子置态 REMOVING 并移出延迟探测队列：
-     *    与 device_register() 中检查 parent->state 共享同一把 g_dev_tree_lock，
+     * 1. 按全局锁序（g_dev_core.lock > dev->lock）原子置态 REMOVING 并移出延迟探测队列：
+     *    与 device_register() 中检查 parent->state 共享同一把 g_dev_core.lock，
      *    彻底杜绝“父刚进入 REMOVING、子同时绕过检查挂入 children”的 SMP 竞态。
      */
-    spin_lock_irqsave(&g_dev_tree_lock, &irq_flags);
+    spin_lock_irqsave(&g_dev_core.lock, &irq_flags);
     spin_lock_irqsave(&dev->lock, &dev_flags);
     if (dev->state == DEV_STATE_UNREGISTERED || dev->state == DEV_STATE_REMOVING) {
         spin_unlock_irqrestore(&dev->lock, dev_flags);
-        spin_unlock_irqrestore(&g_dev_tree_lock, irq_flags);
+        spin_unlock_irqrestore(&g_dev_core.lock, irq_flags);
         return;
     }
     dev->state = DEV_STATE_REMOVING;
     spin_unlock_irqrestore(&dev->lock, dev_flags);
     device_deferred_probe_remove_locked(dev);
-    spin_unlock_irqrestore(&g_dev_tree_lock, irq_flags);
+    spin_unlock_irqrestore(&g_dev_core.lock, irq_flags);
 
     /* 2. 级联卸载全部子设备（每次在树锁内取首子节点并加引用，放锁后递归注销） */
     for (;;) {
         device_t *child = NULL;
 
-        spin_lock_irqsave(&g_dev_tree_lock, &irq_flags);
+        spin_lock_irqsave(&g_dev_core.lock, &irq_flags);
         if (!list_empty(&dev->children)) {
             child = CONTAINER_OF(dev->children.next, device_t, sibling);
             device_get(child);
         }
-        spin_unlock_irqrestore(&g_dev_tree_lock, irq_flags);
+        spin_unlock_irqrestore(&g_dev_core.lock, irq_flags);
 
         if (child == NULL) {
             break;
@@ -1131,9 +1028,9 @@ void device_unregister(device_t *dev) {
         spin_unlock_irqrestore(&dev->bus->lock, irq_flags);
     }
 
-    /* 6. 从纵向拓扑树（parent->children）与全局序链表（g_device_all_list）摘除 */
+    /* 6. 从纵向拓扑树（parent->children）与全局序链表（g_dev_core.device_all_list）摘除 */
     device_t *parent = NULL;
-    spin_lock_irqsave(&g_dev_tree_lock, &irq_flags);
+    spin_lock_irqsave(&g_dev_core.lock, &irq_flags);
     parent = dev->parent;
     list_del(&dev->sibling);
     list_head_init(&dev->sibling);
@@ -1141,10 +1038,10 @@ void device_unregister(device_t *dev) {
     list_head_init(&dev->all_node);
     dev->parent = NULL;
     dev->state  = DEV_STATE_UNREGISTERED;
-    spin_unlock_irqrestore(&g_dev_tree_lock, irq_flags);
+    spin_unlock_irqrestore(&g_dev_core.lock, irq_flags);
 
     /* 7. 归还父节点引用，并释放本设备注册时的初始引用（归零时触发 dev->release） */
-    if (parent != NULL && parent != &g_root_device) {
+    if (parent != NULL && parent != &g_dev_core.root_device) {
         device_put(parent);
     }
     device_put(dev);
@@ -1283,12 +1180,12 @@ void driver_unregister(driver_t *drv) {
 }
 
 /* =========================================================================
- * 10. 全局电源管理与关机（零动态分配，自适应线性快路径与 DAG 拓扑排序）
+ * 9. 全局电源管理与关机（零动态分配，自适应线性快路径与 DAG 拓扑排序）
  * ========================================================================= */
 
 /** 清除所有设备的内部三色拓扑排序标记（0=未访问, 1=访问中, 2=已完成） */
 static void device_pm_clear_marks(void) {
-    LIST_FOR_EACH(pos, &g_device_all_list) {
+    LIST_FOR_EACH(pos, &g_dev_core.device_all_list) {
         device_t *dev = CONTAINER_OF(pos, device_t, all_node);
         dev->pm_mark = 0U;
     }
@@ -1335,7 +1232,7 @@ static void device_invoke_shutdown(device_t *dev) {
  * @brief 后序 DFS 休眠：先确保本节点全部子设备与 DAG 下游消费者进入休眠，再休眠本节点
  */
 static int32 device_suspend_dfs(device_t *dev) {
-    if (dev == NULL || dev == &g_root_device || dev->pm_mark == 2U) {
+    if (dev == NULL || dev == &g_dev_core.root_device || dev->pm_mark == 2U) {
         return 0;
     }
     if (dev->pm_mark == 1U) {
@@ -1381,7 +1278,7 @@ static int32 device_suspend_dfs(device_t *dev) {
  * @brief 前置依赖 DFS 唤醒：先确保父节点与 DAG 上游供应者全部唤醒，再唤醒本节点
  */
 static void device_resume_dfs(device_t *dev) {
-    if (dev == NULL || dev == &g_root_device || dev->pm_mark == 2U) {
+    if (dev == NULL || dev == &g_dev_core.root_device || dev->pm_mark == 2U) {
         return;
     }
     if (dev->pm_mark == 1U) {
@@ -1390,7 +1287,7 @@ static void device_resume_dfs(device_t *dev) {
     dev->pm_mark = 1U;
 
     /* 1. 先唤醒纵向树上的父节点 */
-    if (dev->parent != NULL && dev->parent != &g_root_device) {
+    if (dev->parent != NULL && dev->parent != &g_dev_core.root_device) {
         device_resume_dfs(dev->parent);
     }
 
@@ -1418,7 +1315,7 @@ static void device_resume_dfs(device_t *dev) {
  * @brief 后序 DFS 关机静默：先静默全部子设备与 DAG 下游消费者（如 NVMe），再静默供应者（如 IOMMU/IOAPIC）
  */
 static void device_shutdown_dfs(device_t *dev) {
-    if (dev == NULL || dev == &g_root_device || dev->pm_mark == 2U) {
+    if (dev == NULL || dev == &g_dev_core.root_device || dev->pm_mark == 2U) {
         return;
     }
     if (dev->pm_mark == 1U) {
@@ -1446,15 +1343,11 @@ static void device_shutdown_dfs(device_t *dev) {
  * @brief S3 深度休眠总入口（任一设备拒绝休眠时自动按正序回滚唤醒已休眠设备）
  */
 int32 device_suspend_all(void) {
-    if (g_device_core_inited == FALSE) {
-        return 0;
-    }
-
     int32 err = 0;
 
-    if (g_dag_link_count == 0U) {
-        /* 快路径：无跨总线 DAG 边时，逆序扫描 g_device_all_list 即为严格子先于父 */
-        LIST_FOR_EACH_PREV_SAFE(pos, tmp, &g_device_all_list) {
+    if (g_dev_core.dag_link_count == 0U) {
+        /* 快路径：无跨总线 DAG 边时，逆序扫描 g_dev_core.device_all_list 即为严格子先于父 */
+        LIST_FOR_EACH_PREV_SAFE(pos, tmp, &g_dev_core.device_all_list) {
             device_t *dev = CONTAINER_OF(pos, device_t, all_node);
             if (dev->state != DEV_STATE_BOUND || dev->driver == NULL) {
                 continue;
@@ -1470,7 +1363,7 @@ int32 device_suspend_all(void) {
     } else {
         /* 存在跨总线 DAG 边：自动切换 DFS 拓扑保序 */
         device_pm_clear_marks();
-        LIST_FOR_EACH_PREV_SAFE(pos, tmp, &g_device_all_list) {
+        LIST_FOR_EACH_PREV_SAFE(pos, tmp, &g_dev_core.device_all_list) {
             device_t *dev = CONTAINER_OF(pos, device_t, all_node);
             err = device_suspend_dfs(dev);
             if (err != 0) {
@@ -1493,12 +1386,8 @@ int32 device_suspend_all(void) {
  * @brief S3 唤醒恢复总入口（严格保证父节点与 DAG 上游供应者先于子设备/消费者恢复）
  */
 void device_resume_all(void) {
-    if (g_device_core_inited == FALSE) {
-        return;
-    }
-
-    if (g_dag_link_count == 0U) {
-        LIST_FOR_EACH_SAFE(pos, tmp, &g_device_all_list) {
+    if (g_dev_core.dag_link_count == 0U) {
+        LIST_FOR_EACH_SAFE(pos, tmp, &g_dev_core.device_all_list) {
             device_t *dev = CONTAINER_OF(pos, device_t, all_node);
             if (dev->state != DEV_STATE_SUSPENDED || dev->driver == NULL) {
                 continue;
@@ -1511,7 +1400,7 @@ void device_resume_all(void) {
         }
     } else {
         device_pm_clear_marks();
-        LIST_FOR_EACH_SAFE(pos, tmp, &g_device_all_list) {
+        LIST_FOR_EACH_SAFE(pos, tmp, &g_dev_core.device_all_list) {
             device_t *dev = CONTAINER_OF(pos, device_t, all_node);
             device_resume_dfs(dev);
         }
@@ -1524,18 +1413,14 @@ void device_resume_all(void) {
  * @brief 系统关机/重启前静默所有硬件（与 S3 休眠一致，同时保证树父子逆序与 DAG 依赖逆序）
  */
 void device_shutdown_all(void) {
-    if (g_device_core_inited == FALSE) {
-        return;
-    }
-
-    if (g_dag_link_count == 0U) {
-        LIST_FOR_EACH_PREV_SAFE(pos, tmp, &g_device_all_list) {
+    if (g_dev_core.dag_link_count == 0U) {
+        LIST_FOR_EACH_PREV_SAFE(pos, tmp, &g_dev_core.device_all_list) {
             device_t *dev = CONTAINER_OF(pos, device_t, all_node);
             device_invoke_shutdown(dev);
         }
     } else {
         device_pm_clear_marks();
-        LIST_FOR_EACH_PREV_SAFE(pos, tmp, &g_device_all_list) {
+        LIST_FOR_EACH_PREV_SAFE(pos, tmp, &g_dev_core.device_all_list) {
             device_t *dev = CONTAINER_OF(pos, device_t, all_node);
             device_shutdown_dfs(dev);
         }
@@ -1545,7 +1430,7 @@ void device_shutdown_all(void) {
 }
 
 /* =========================================================================
- * 11. 调试自省：打印全局设备拓扑树、DAG 依赖、总线总览与功能类总览
+ * 10. 调试自省：打印全局设备拓扑树、DAG 依赖、总线总览与功能类总览
  * ========================================================================= */
 
 /**
@@ -1589,48 +1474,36 @@ static void device_dump_node_recursive(const device_t *dev, uint32 depth) {
 }
 
 void device_dump_tree(void) {
-    if (g_device_core_inited == FALSE) {
-        return;
-    }
-
-    /* 持 g_dev_tree_lock 保护多核 Shell 随时调用打印时不被并发热拔出破坏链表 */
+    /* 持 g_dev_core.lock 保护多核 Shell 随时调用打印时不被并发热拔出破坏链表 */
     uint64 irq_flags;
-    spin_lock_irqsave(&g_dev_tree_lock, &irq_flags);
+    spin_lock_irqsave(&g_dev_core.lock, &irq_flags);
     PR_INFO("========== Global Device Topology Tree ==========\n");
-    device_dump_node_recursive(&g_root_device, 0U);
+    device_dump_node_recursive(&g_dev_core.root_device, 0U);
     PR_INFO("=================================================\n");
-    spin_unlock_irqrestore(&g_dev_tree_lock, irq_flags);
+    spin_unlock_irqrestore(&g_dev_core.lock, irq_flags);
 }
 
 void bus_dump_all(void) {
-    if (g_device_core_inited == FALSE) {
-        return;
-    }
-
     uint64 irq_flags;
-    spin_lock_irqsave(&g_dev_tree_lock, &irq_flags);
+    spin_lock_irqsave(&g_dev_core.lock, &irq_flags);
     PR_INFO("========== Registered Buses ==========\n");
-    LIST_FOR_EACH(pos, &g_bus_list) {
+    LIST_FOR_EACH(pos, &g_dev_core.bus_list) {
         const bus_t *bus = CONTAINER_OF(pos, bus_t, bus_node);
         PR_INFO("  bus '%s': devices=%d, drivers=%d\n",
                 bus->name, (int32)bus->dev_count, (int32)bus->drv_count);
     }
     PR_INFO("======================================\n");
-    spin_unlock_irqrestore(&g_dev_tree_lock, irq_flags);
+    spin_unlock_irqrestore(&g_dev_core.lock, irq_flags);
 }
 
 void device_class_dump_all(void) {
-    if (g_device_core_inited == FALSE) {
-        return;
-    }
-
     uint64 irq_flags;
-    spin_lock_irqsave(&g_dev_tree_lock, &irq_flags);
+    spin_lock_irqsave(&g_dev_core.lock, &irq_flags);
     PR_INFO("========== Registered Device Classes ==========\n");
-    LIST_FOR_EACH(pos, &g_class_list) {
+    LIST_FOR_EACH(pos, &g_dev_core.class_list) {
         const device_class_t *cls = CONTAINER_OF(pos, device_class_t, class_node);
         PR_INFO("  class '%s': devices=%d\n", cls->name, (int32)cls->dev_count);
     }
     PR_INFO("===============================================\n");
-    spin_unlock_irqrestore(&g_dev_tree_lock, irq_flags);
+    spin_unlock_irqrestore(&g_dev_core.lock, irq_flags);
 }

@@ -287,6 +287,25 @@ typedef struct device_t {
 } device_t;
 
 /* =========================================================================
+ * 1. 全局核心静态状态
+ * ========================================================================= */
+typedef struct {
+    uint32      lock;                /* 全局树结构锁：保护本结构体下全部链表与状态 */
+    boolean     defer_running;       /* 延迟探测队列防重入标志 */
+    boolean     defer_progressed;    /* 本轮延迟探测是否有新绑定进展 */
+
+    uint32      dag_link_count;      /* 当前活跃的跨总线 DAG 依赖边总数 */
+    uint32      next_device_id;      /* 全局唯一设备 ID 分配器（0 保留给 root） */
+
+    list_head_t bus_list;            /* 全局已注册总线哨兵链表头 */
+    list_head_t class_list;          /* 全局已注册跨总线功能类哨兵链表头 */
+    list_head_t device_all_list;     /* 全局设备注册拓扑序链表（父严格先于子） */
+    list_head_t deferred_probe_list; /* 全局延迟探测队列（DEV_ERR_PROBE_DEFER） */
+
+    device_t    root_device;         /* 全局设备树虚拟根节点（放末尾避免挤占热字段） */
+} device_core_mgr_t;
+
+/* =========================================================================
  * 4. 驱动私有数据标准内联存取器（对齐 Linux dev_set_drvdata / dev_get_drvdata）
  * ========================================================================= */
 
@@ -309,9 +328,6 @@ static inline void *dev_get_drvdata(const device_t *dev) {
 /* =========================================================================
  * 5. 对外核心 API 声明
  * ========================================================================= */
-
-/** 初始化设备树根节点及总线/功能类/DAG/延迟探测总表（零动态分配，由 device_core_init 调用） */
-void device_core_setup(void);
 
 /** 完整设备模型子系统启动入口（实现于 init/device_core_init.c，注册内置总线与 5 个基础功能类） */
 void device_core_init(void);
