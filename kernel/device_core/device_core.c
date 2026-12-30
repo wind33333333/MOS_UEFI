@@ -62,52 +62,7 @@ static boolean     g_device_core_inited = FALSE;
 /* 前向声明：供 device_bind_driver 与延迟探测引擎互调 */
 static void device_try_attach_driver(device_t *dev);
 
-/* =========================================================================
- * 2. 内部独立字符串辅助函数（零外部 libc 依赖）
- * ========================================================================= */
 
-/**
- * @brief 将源字符串安全拷贝至定长目标缓冲区，始终保证末尾写入 '\0'
- *
- * @param dst     目标缓冲区
- * @param src     源字符串（可为 NULL，此时将 dst 置空串）
- * @param max_len 目标缓冲区总字节数（含结尾 '\0'）
- */
-static void dev_str_copy(char8 *dst, const char8 *src, uint32 max_len) {
-    if (dst == NULL || max_len == 0U) {
-        return;
-    }
-    if (src == NULL) {
-        dst[0] = '\0';
-        return;
-    }
-
-    uint32 i = 0U;
-    while (i + 1U < max_len && src[i] != '\0') {
-        dst[i] = src[i];
-        i++;
-    }
-    dst[i] = '\0';
-}
-
-/**
- * @brief 逐字节比较两个 C 字符串是否完全相等
- *
- * @return boolean 两串均非 NULL 且内容完全一致返回 TRUE，否则返回 FALSE
- */
-static boolean dev_str_equal(const char8 *a, const char8 *b) {
-    if (a == NULL || b == NULL) {
-        return FALSE;
-    }
-    while (*a != '\0' && *b != '\0') {
-        if (*a != *b) {
-            return FALSE;
-        }
-        a++;
-        b++;
-    }
-    return (*a == *b) ? TRUE : FALSE;
-}
 
 /* =========================================================================
  * 3. 核心表初始化与根节点获取
@@ -134,7 +89,7 @@ void device_core_setup(void) {
     list_head_init(&g_deferred_probe_list);
 
     /* 构造常驻虚拟根节点 root（不归属任何总线，永不注销、永不释放） */
-    dev_str_copy(g_root_device.name, "root", DEVICE_NAME_MAX);
+    asm_strscpy(g_root_device.name, "root", DEVICE_NAME_MAX);
     g_root_device.id           = 0U;
     g_root_device.state        = DEV_STATE_REGISTERED;
     g_root_device.pm_mark      = 0U;
@@ -234,7 +189,7 @@ int32 bus_register(bus_t *bus) {
     /* 禁止重复注册同名总线 */
     LIST_FOR_EACH(pos, &g_bus_list) {
         bus_t *existing = CONTAINER_OF(pos, bus_t, bus_node);
-        if (dev_str_equal(existing->name, bus->name) == TRUE) {
+        if (asm_str_equal(existing->name, bus->name) == TRUE) {
             spin_unlock_irqrestore(&g_dev_tree_lock, irq_flags);
             PR_ERROR("[DEV] bus_register duplicate bus name '%s'.\n", bus->name);
             return -1;
@@ -269,7 +224,7 @@ bus_t *bus_find_by_name(const char8 *name) {
 
     LIST_FOR_EACH(pos, &g_bus_list) {
         bus_t *bus = CONTAINER_OF(pos, bus_t, bus_node);
-        if (dev_str_equal(bus->name, name) == TRUE) {
+        if (asm_str_equal(bus->name, name) == TRUE) {
             spin_unlock_irqrestore(&g_dev_tree_lock, irq_flags);
             return bus;
         }
@@ -392,7 +347,7 @@ int32 device_class_register(device_class_t *cls) {
 
     LIST_FOR_EACH(pos, &g_class_list) {
         device_class_t *existing = CONTAINER_OF(pos, device_class_t, class_node);
-        if (dev_str_equal(existing->name, cls->name) == TRUE) {
+        if (asm_str_equal(existing->name, cls->name) == TRUE) {
             spin_unlock_irqrestore(&g_dev_tree_lock, irq_flags);
             PR_ERROR("[DEV] device_class_register duplicate class '%s'.\n", cls->name);
             return -1;
@@ -424,7 +379,7 @@ device_class_t *device_class_find_by_name(const char8 *name) {
 
     LIST_FOR_EACH(pos, &g_class_list) {
         device_class_t *cls = CONTAINER_OF(pos, device_class_t, class_node);
-        if (dev_str_equal(cls->name, name) == TRUE) {
+        if (asm_str_equal(cls->name, name) == TRUE) {
             spin_unlock_irqrestore(&g_dev_tree_lock, irq_flags);
             return cls;
         }
@@ -1030,7 +985,7 @@ void device_init_struct(device_t *dev, const char8 *name, device_t *parent, bus_
         return;
     }
 
-    dev_str_copy(dev->name, name, DEVICE_NAME_MAX);
+    asm_strscpy(dev->name, name, DEVICE_NAME_MAX);
     dev->id           = 0U;
     dev->state        = DEV_STATE_UNREGISTERED;
     dev->pm_mark      = 0U;

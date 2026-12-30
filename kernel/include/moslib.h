@@ -630,130 +630,331 @@ static inline uint64 asm_forward_find_qword(void *address,uint64 count,uint64 va
     return result;
 }
 
-static inline char *asm_strcpy(char *Dest, const char *Src) {
-    __asm__ __volatile__(
-        "cld\n\t"
-        "1:\n\t"
-        "lodsb\n\t"               // 从 [rsi] 读取字节到 al，rsi++
-        "stosb\n\t"               // 将 al 写入 [rdi]，rdi++
-        "testb %%al, %%al\n\t"    // 检查是否为 '\0'
-        "jne 1b\n\t"              // 如果不是，继续循环
-        : "+S"(Src), "+D"(Dest)   // 声明 Src 和 Dest 既是输入也是输出（会被修改）
-        :
-        : "rax", "memory", "cc"   // 声明 al(rax) 被破坏，有内存修改，有标志位变化
-    );
-    return Dest;
-}
+/* =========================================================================
+ * 1. 字符串长度计算：asm_strlen / asm_strnlen
+ * ========================================================================= */
 
-static inline char *asm_strncpy(char *Dest, const char *Src, long Count) {
-    __asm__ __volatile__(
-        "cld\n\t"
-        "1:\n\t"
-        "decq %2\n\t"             // Count--
-        "js 2f\n\t"               // 如果 Count 减到负数（标志位符号位为1），跳出
-        "lodsb\n\t"               // 读取源字符
-        "stosb\n\t"               // 写入目标字符
-        "testb %%al, %%al\n\t"    // 检查是否为 '\0'
-        "jne 1b\n\t"              // 如果不是，继续循环
+/**
+ * @brief 计算以 '\0' 结尾的字符串长度（不含末尾 '\0'，64 位安全）
+ *
+ * @param str 只读源字符串指针
+ * @return uint64 字符串字节长度；str 为 NULL 时安全返回 0
+ */
+static inline uint64 asm_strlen(const char8 *str) {
+    if (str == NULL) {
+        return 0ULL;
+    }
 
-        // 🌟 精妙之处：如果中途遇到了 '\0'，利用剩余的 Count (rcx) 和 al(0) 进行批量补零
-        "rep stosb\n\t"
-
-        "2:\n\t"
-        : "+S"(Src), "+D"(Dest), "+c"(Count) // 声明 Src、Dest、Count 都会被修改
-        :
-        : "rax", "memory", "cc"
-    );
-    return Dest;
-}
-
-static inline char *asm_strcat(char *Dest, const char *Src) {
+    uint64 len;
     __asm__ __volatile__(
         "cld\n\t"
         "repne\n\t"
-        "scasb\n\t"               // 扫描 Dest 寻找 '\0'
-        "decq %0\n\t"             // 回退一位（%0 对应 Dest），使其恰好覆盖旧的 '\0'
-
-        "1:\n\t"
-        "lodsb\n\t"               // 从 Src 读取字节到 al，rsi++
-        "stosb\n\t"               // 将 al 写入 Dest，rdi++ (注意此处修正了 \n\r 为 \n\t)
-        "testb %%al, %%al\n\t"    // 检查是否复制完了 '\0'
-        "jne 1b\n\t"              // 如果没完，继续循环
-
-        : "+D"(Dest), "+S"(Src)   // 🌟 修正1：Dest(rdi) 和 Src(rsi) 声明为输入输出兼顾
-        : "a"(0), "c"(-1ul)       // al=0 用于 scasb 匹配，rcx设为最大初值
-        : "memory", "cc"          // 🌟 修正2：声明内存和标志位被破坏
+        "scasb\n\t"               /* 从 rcx=~0ULL 起递减扫描，直至命中 al=0 ('\0') */
+        "notq %0\n\t"             /* ~rcx = 扫描过的总字节数（含 '\0'） */
+        "decq %0\n\t"             /* 减 1 剔除末尾 '\0' 即为实际长度 */
+        : "=c"(len), "+D"(str)
+        : "a"(0), "0"(~0ULL)      /* al=0 只读，rcx 初值置全 1 */
+        : "memory", "cc"
     );
-    return Dest;
+    return len;
 }
 
-static inline int asm_strcmp(const char *FirstPart, const char *SecondPart) {
-    register int __res;
+/**
+ * @brief 带最大长度上限的字符串长度计算（防未终止缓冲区越界触发 #PF）
+ *
+ * @param str     只读源字符串指针
+ * @param max_len 允许扫描的最大字节数
+ * @return uint64 若前 max_len 字节内存在 '\0' 则返回其长度，否则返回 max_len；NULL 返回 0
+ */
+static inline uint64 asm_strnlen(const char8 *str, uint64 max_len) {
+    if (str == NULL || max_len == 0ULL) {
+        return 0ULL;
+    }
+
+    const char8 *p   = str;
+    uint64       rem = max_len;
+    __asm__ __volatile__(
+        "cld\n\t"
+        "repne\n\t"
+        "scasb\n\t"               /* 最多扫描 max_len 字节，命中 '\0' 或 rem==0 停止 */
+        "jne 1f\n\t"              /* 若因 rem==0 退出（未命中 '\0'），p 正好停在 str+max_len */
+        "decq %0\n\t"             /* 若命中 '\0'（ZF=1），scasb 多前进 1 字节，回退 1 位 */
+        "1:\n\t"
+        : "+D"(p), "+c"(rem)
+        : "a"(0)
+        : "memory", "cc"
+    );
+    return (uint64)(p - str);
+}
+
+/* =========================================================================
+ * 2. 字符串拷贝与拼接：asm_strscpy / asm_strcpy / asm_strncpy / asm_strcat
+ * ========================================================================= */
+
+/**
+ * @brief 内核推荐：安全定长字符串拷贝（对齐 Linux strscpy 语义）
+ *
+ * 核心特性：
+ *   1. 只要 count > 0，100% 强制保证 dest 以 '\0' 结尾（绝不产生悬空未终止字符串）；
+ *   2. 遇到源串 '\0' 立刻停止，不会像 strncpy 那样白白清零剩余缓冲区；
+ *   3. 通过返回值明确告知调用方实际长度或是否发生截断。
+ *
+ * @param dest  目标缓冲区指针
+ * @param src   只读源字符串指针（若为 NULL 且 count>0，会将 dest[0] 置 '\0' 并返回 -1）
+ * @param count 目标缓冲区总字节大小（含末尾 '\0' 占位）
+ * @return int64 成功未截断返回实际拷贝字节数（不含 '\0'）；参数非法或发生截断返回 -1
+ */
+static inline int64 asm_strscpy(char8 *dest, const char8 *src, uint64 count) {
+    if (dest == NULL || count == 0ULL) {
+        return -1LL;
+    }
+    if (src == NULL) {
+        dest[0] = '\0';
+        return -1LL;
+    }
+
+    char8       *d     = dest;
+    const char8 *s     = src;
+    uint64       avail = count - 1ULL; /* 为末尾 '\0' 强制预留 1 字节 */
+    int64        res;
+
     __asm__ __volatile__(
         "cld\n\t"
         "1:\n\t"
+        "testq %2, %2\n\t"        /* 检查剩余可写非 '\0' 字节名额（avail == 0?） */
+        "jz 2f\n\t"               /* 名额用尽：跳去强制补 '\0' 并判定是否截断 */
+        "lodsb\n\t"               /* al = *(uint8 *)s++ */
+        "testb %%al, %%al\n\t"    /* 源串是否结束？ */
+        "jz 3f\n\t"               /* 源串已结束：跳去补 '\0' 并计算拷贝长度 */
+        "stosb\n\t"               /* *(uint8 *)d++ = al */
+        "decq %2\n\t"             /* avail-- */
+        "jmp 1b\n\t"
+
+        "2:\n\t"
+        "movb $0, (%0)\n\t"       /* 强制在 dest[count - 1] 写入 '\0' */
+        "cmpb $0, (%1)\n\t"       /* 探测源串下一字节是否恰好也是 '\0' */
+        "je 4f\n\t"               /* 恰好结束 -> 完整装下，未发生截断 */
+        "movq $-1, %3\n\t"        /* 源串仍有剩余字节 -> 发生截断，返回 -1 */
+        "jmp 5f\n\t"
+
+        "3:\n\t"
+        "movb $0, (%0)\n\t"       /* 写入终止符 '\0' */
+
+        "4:\n\t"
+        "movq %0, %3\n\t"
+        "subq %4, %3\n\t"         /* res = d - dest（不含 '\0' 的实际拷贝长度） */
+
+        "5:\n\t"
+        : "+D"(d), "+S"(s), "+c"(avail), "=&r"(res) /* =&r 防止 res 与只读输入 %4 共用寄存器 */
+        : "r"(dest)
+        : "rax", "memory", "cc"
+    );
+    return res;
+}
+
+/**
+ * @brief 标准字符串拷贝（自动包含末尾 '\0'，调用方须确保 dest 空间充足）
+ *
+ * @param dest 目标缓冲区指针
+ * @param src  只读源字符串指针
+ * @return char8* 始终返回原始目标基址 dest；任一参数为 NULL 或同址拷贝直接安全返回
+ */
+static inline char8 *asm_strcpy(char8 *dest, const char8 *src) {
+    if (dest == NULL || src == NULL || dest == src) {
+        return dest;
+    }
+
+    char8 *d = dest; /* 使用临时游标递增，保证最终返回原始 dest */
+    __asm__ __volatile__(
+        "cld\n\t"
+        "1:\n\t"
+        "lodsb\n\t"               /* al = *(uint8 *)src++ */
+        "stosb\n\t"               /* *(uint8 *)d++ = al（遇到 '\0' 也会一并写入） */
+        "testb %%al, %%al\n\t"
+        "jne 1b\n\t"
+        : "+S"(src), "+D"(d)
+        :
+        : "rax", "memory", "cc"
+    );
+    return dest;
+}
+
+/**
+ * @brief 标准定长拷贝（保留标准 strncpy 语义：不足补零、超长不强制补 '\0'）
+ *
+ * @note  适用于拷贝无 '\0' 定长固件字段（如 ACPI 签名）；常规字符串拷贝请改用 asm_strscpy()。
+ * @param dest  目标缓冲区指针
+ * @param src   只读源字符串指针
+ * @param count 精确写入的总字节数（0 时安全空操作）
+ * @return char8* 始终返回原始目标基址 dest
+ */
+static inline char8 *asm_strncpy(char8 *dest, const char8 *src, uint64 count) {
+    if (dest == NULL || src == NULL || count == 0ULL) {
+        return dest;
+    }
+
+    char8 *d = dest;
+    __asm__ __volatile__(
+        "cld\n\t"
+        "1:\n\t"
+        "testq %2, %2\n\t"        /* 无符号判零，彻底避免最高位为 1 时误判负数 */
+        "jz 2f\n\t"
+        "decq %2\n\t"
         "lodsb\n\t"
-        "scasb\n\t"
+        "stosb\n\t"
+        "testb %%al, %%al\n\t"
+        "jne 1b\n\t"
+
+        /* 源串提前结束：此时 al==0 且 rcx 为剩余字节数，批量补零填满 count */
+        "rep stosb\n\t"
+
+        "2:\n\t"
+        : "+S"(src), "+D"(d), "+c"(count)
+        :
+        : "rax", "memory", "cc"
+    );
+    return dest;
+}
+
+/**
+ * @brief 标准字符串拼接（将 src 追加至 dest 末尾，自动保留末尾 '\0'）
+ *
+ * @param dest 目标缓冲区指针（须已有 '\0' 结尾且剩余空间充足）
+ * @param src  待追加的源字符串指针
+ * @return char8* 始终返回原始目标基址 dest
+ */
+static inline char8 *asm_strcat(char8 *dest, const char8 *src) {
+    if (dest == NULL || src == NULL) {
+        return dest;
+    }
+
+    char8  *d       = dest;
+    uint8   al_val  = 0U;
+    uint64  rcx_cnt = ~0ULL;
+
+    __asm__ __volatile__(
+        "cld\n\t"
+        "repne\n\t"
+        "scasb\n\t"               /* 扫描 dest 直至命中 '\0'（命中后 d 指向 '\0' 下一字节） */
+        "decq %0\n\t"             /* 回退 1 字节，使后续拷贝恰好覆盖旧 '\0' */
+
+        "1:\n\t"
+        "lodsb\n\t"
+        "stosb\n\t"
+        "testb %%al, %%al\n\t"
+        "jne 1b\n\t"
+        : "+D"(d), "+S"(src), "+a"(al_val), "+c"(rcx_cnt)
+        :
+        : "memory", "cc"
+    );
+    return dest;
+}
+
+/* =========================================================================
+ * 3. 字符串比较与安全判等：asm_strcmp / asm_strncmp / asm_str_equal
+ * ========================================================================= */
+
+/**
+ * @brief 按无符号字节序比较两个字符串（对应标准 strcmp）
+ *
+ * 空指针约定：双 NULL 或同指针返回 0；仅左空返回 -1；仅右空返回 1。
+ * @note  总线匹配或名称判等时若不希望双 NULL 视作相等，请使用 asm_str_equal()。
+ */
+static inline int32 asm_strcmp(const char8 *first, const char8 *second) {
+    if (first == second) {
+        return 0;
+    }
+    if (first == NULL) {
+        return -1;
+    }
+    if (second == NULL) {
+        return 1;
+    }
+
+    int32 res;
+    __asm__ __volatile__(
+        "cld\n\t"
+        "1:\n\t"
+        "lodsb\n\t"               /* al = (uint8)*second++ */
+        "scasb\n\t"               /* 计算 al - (uint8)*first++ */
         "jne 2f\n\t"
         "testb %%al, %%al\n\t"
         "jne 1b\n\t"
         "xorl %%eax, %%eax\n\t"
         "jmp 3f\n\t"
+
         "2:\n\t"
-        "movl $1, %%eax\n\t"
-        "jl 3f\n\t"
-        "negl %%eax\n\t"
+        "movl $1, %%eax\n\t"      /* 先假设 first > second */
+        "jb 3f\n\t"               /* 无符号借位 CF=1 表示 second < first，保持 +1 */
+        "negl %%eax\n\t"          /* 否则 first < second，取反返回 -1 */
+
         "3:\n\t"
-        : "=a"(__res), "+D"(FirstPart), "+S"(SecondPart) // 声明指针会被修改
+        : "=a"(res), "+D"(first), "+S"(second)
         :
         : "memory", "cc"
     );
-    return __res;
+    return res;
 }
 
-static inline int asm_strncmp(const char *FirstPart, const char *SecondPart, long Count) {
-    register int __res;
+/**
+ * @brief 按无符号字节序定长比较两个字符串（对应标准 strncmp）
+ *
+ * @param first  左操作字符串
+ * @param second 右操作字符串
+ * @param count  最大比较字节数（0 时直接返回 0）
+ * @return int32 前 count 字节相等返回 0，否则返回 -1 或 1
+ */
+static inline int32 asm_strncmp(const char8 *first, const char8 *second, uint64 count) {
+    if (count == 0ULL || first == second) {
+        return 0;
+    }
+    if (first == NULL) {
+        return -1;
+    }
+    if (second == NULL) {
+        return 1;
+    }
+
+    int32 res;
     __asm__ __volatile__(
         "cld\n\t"
         "1:\n\t"
-        "decq %3\n\t"             // Count-- (对应第 4 个操作数 %3: Count)
-        "js 2f\n\t"               // 如果 Count 减到负数（符号位置位），跳出
-        "lodsb\n\t"               // 从 SecondPart 读取字节到 al，rsi++
-        "scasb\n\t"               // 将 al 与 FirstPart 指向的字节比较，rdi++
-        "jne 3f\n\t"              // 如果不相等，跳转到不相等处理分支
-        "testb %%al, %%al\n\t"    // 检查是否遇到了字符串结束符 '\0'
-        "jne 1b\n\t"              // 如果不是 '\0'，继续循环
+        "testq %3, %3\n\t"        /* 无符号判零：已比满 count 字节则相等 */
+        "jz 2f\n\t"
+        "decq %3\n\t"
+        "lodsb\n\t"               /* al = (uint8)*second++ */
+        "scasb\n\t"               /* 计算 al - (uint8)*first++ */
+        "jne 3f\n\t"
+        "testb %%al, %%al\n\t"
+        "jne 1b\n\t"
 
         "2:\n\t"
-        "xorl %%eax, %%eax\n\t"   // 相等或达到 Count 上限：返回 0
+        "xorl %%eax, %%eax\n\t"
         "jmp 4f\n\t"
 
         "3:\n\t"
-        "movl $1, %%eax\n\t"      // 不相等：初步设为 1
-        "jl 4f\n\t"               // 如果小于
-        "negl %%eax\n\t"          // 取反变为 -1
+        "movl $1, %%eax\n\t"
+        "jb 4f\n\t"               /* 无符号比较：second < first -> 返回 +1 */
+        "negl %%eax\n\t"          /* 否则 first < second -> 返回 -1 */
 
         "4:\n\t"
-        : "=a"(__res), "+D"(FirstPart), "+S"(SecondPart), "+c"(Count) // 🌟 全部修正为输入输出兼顾
+        : "=a"(res), "+D"(first), "+S"(second), "+c"(count)
         :
-        : "memory", "cc"          // 声明内存和标志位被修改
-    );
-    return __res;
-}
-
-static inline int asm_strlen(const char *String) {
-    register int __res;
-    __asm__ __volatile__(
-        "cld\n\t"
-        "repne\n\t"
-        "scasb\n\t"
-        "notl %0\n\t"
-        "decl %0\n\t"
-        : "=c"(__res), "+D"(String)       // 声明 String(rdi) 会被修改
-        : "a"(0), "0"(-1ul)              // 初始 rcx 设为最大值
         : "memory", "cc"
     );
-    return __res;
+    return res;
+}
+
+/**
+ * @brief 内核专用安全字符串判等（专用于总线 match / 设备名 / 兼容字符串匹配）
+ *
+ * @return boolean 两串均非 NULL 且内容完全一致返回 TRUE；任一为 NULL 或内容不同均返回 FALSE
+ */
+static inline boolean asm_str_equal(const char8 *a, const char8 *b) {
+    if (a == NULL || b == NULL) {
+        return FALSE;
+    }
+    return (asm_strcmp(a, b) == 0) ? TRUE : FALSE;
 }
 
 /** 从指定端口读取一个字节 */
