@@ -45,17 +45,26 @@ static inline void list_head_init(list_head_t *head) {
     head->next = head;
 }
 
-/**
- * 遍历双向链表
- */
-#define list_for_each(pos, head) \
-for (pos = (head)->next; pos != (head); pos = pos->next)
+/** 正向只读遍历双向链表（循环体内禁止删除 pos） */
+#define LIST_FOR_EACH(pos, head) \
+for (list_head_t *(pos) = (head)->next; (pos) != (head); (pos) = (pos)->next)
 
-/**
- * 安全遍历双向链表 (允许在循环内调用 list_del 删除当前节点)
- */
-#define list_for_each_safe(pos, n, head) \
-for (pos = (head)->next, n = pos->next; pos != (head); pos = n, n = pos->next)
+/** 正向安全遍历双向链表（允许在循环内调用 list_del 删除当前节点 pos） */
+#define LIST_FOR_EACH_SAFE(pos, n, head) \
+for (list_head_t *(pos) = (head)->next, *(n) = (pos)->next; \
+(pos) != (head); \
+(pos) = (n), (n) = (pos)->next)
+
+/** 逆向只读遍历双向链表（从尾到头，循环体内禁止删除 pos） */
+#define LIST_FOR_EACH_PREV(pos, head) \
+for (list_head_t *(pos) = (head)->prev; (pos) != (head); (pos) = (pos)->prev)
+
+/** 逆向安全遍历双向链表（从尾到头，允许在循环内安全摘除 pos） */
+#define LIST_FOR_EACH_PREV_SAFE(pos, n, head) \
+for (list_head_t *(pos) = (head)->prev, *(n) = (pos)->prev; \
+(pos) != (head); \
+(pos) = (n), (n) = (pos)->prev)
+
 
 /**
  * 将节点从链表中安全摘除，并将其重新初始化为空节点
@@ -69,8 +78,7 @@ static inline void list_del_init(list_head_t *node) {
  * 🌟 优化：复用宏，让代码更优雅
  */
 static inline boolean list_find( list_head_t *node,list_head_t *head) {
-    list_head_t *pos;
-    list_for_each(pos, head) {
+    LIST_FOR_EACH(pos, head) {
         if (pos == node) {
             return TRUE;
         }

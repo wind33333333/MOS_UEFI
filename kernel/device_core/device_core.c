@@ -232,7 +232,7 @@ int32 bus_register(bus_t *bus) {
     spin_lock_irqsave(&g_dev_tree_lock, &irq_flags);
 
     /* 禁止重复注册同名总线 */
-    DEV_LIST_FOR_EACH(pos, &g_bus_list) {
+    LIST_FOR_EACH(pos, &g_bus_list) {
         bus_t *existing = CONTAINER_OF(pos, bus_t, bus_node);
         if (dev_str_equal(existing->name, bus->name) == TRUE) {
             spin_unlock_irqrestore(&g_dev_tree_lock, irq_flags);
@@ -267,7 +267,7 @@ bus_t *bus_find_by_name(const char8 *name) {
     uint64 irq_flags;
     spin_lock_irqsave(&g_dev_tree_lock, &irq_flags);
 
-    DEV_LIST_FOR_EACH(pos, &g_bus_list) {
+    LIST_FOR_EACH(pos, &g_bus_list) {
         bus_t *bus = CONTAINER_OF(pos, bus_t, bus_node);
         if (dev_str_equal(bus->name, name) == TRUE) {
             spin_unlock_irqrestore(&g_dev_tree_lock, irq_flags);
@@ -295,7 +295,7 @@ bus_t *bus_find_by_name(const char8 *name) {
  * @brief 内部辅助（须持有 bus->lock）：在极少数并发脱链竞态下，按递增 id 找首个未访问设备
  */
 static device_t *bus_find_next_by_id_locked(bus_t *bus, uint32 last_id) {
-    DEV_LIST_FOR_EACH(pos, &bus->devices) {
+    LIST_FOR_EACH(pos, &bus->devices) {
         device_t *cand = CONTAINER_OF(pos, device_t, bus_node);
         if (cand->id > last_id) {
             return device_get(cand);
@@ -390,7 +390,7 @@ int32 device_class_register(device_class_t *cls) {
     uint64 irq_flags;
     spin_lock_irqsave(&g_dev_tree_lock, &irq_flags);
 
-    DEV_LIST_FOR_EACH(pos, &g_class_list) {
+    LIST_FOR_EACH(pos, &g_class_list) {
         device_class_t *existing = CONTAINER_OF(pos, device_class_t, class_node);
         if (dev_str_equal(existing->name, cls->name) == TRUE) {
             spin_unlock_irqrestore(&g_dev_tree_lock, irq_flags);
@@ -422,7 +422,7 @@ device_class_t *device_class_find_by_name(const char8 *name) {
     uint64 irq_flags;
     spin_lock_irqsave(&g_dev_tree_lock, &irq_flags);
 
-    DEV_LIST_FOR_EACH(pos, &g_class_list) {
+    LIST_FOR_EACH(pos, &g_class_list) {
         device_class_t *cls = CONTAINER_OF(pos, device_class_t, class_node);
         if (dev_str_equal(cls->name, name) == TRUE) {
             spin_unlock_irqrestore(&g_dev_tree_lock, irq_flags);
@@ -524,7 +524,7 @@ void device_detach_class(device_t *dev) {
  * @brief 内部辅助（须持有 cls->lock）：并发脱链竞态下按递增 id 找首个未访问设备
  */
 static device_t *class_find_next_by_id_locked(device_class_t *cls, uint32 last_id) {
-    DEV_LIST_FOR_EACH(pos, &cls->devices) {
+    LIST_FOR_EACH(pos, &cls->devices) {
         device_t *cand = CONTAINER_OF(pos, device_t, class_node);
         if (cand->id > last_id) {
             return device_get(cand);
@@ -612,14 +612,14 @@ static boolean dev_dag_reaches_locked(device_t *start, device_t *target, uint32 
         return FALSE;
     }
 
-    DEV_LIST_FOR_EACH(pos, &start->children) {
+    LIST_FOR_EACH(pos, &start->children) {
         device_t *child = CONTAINER_OF(pos, device_t, sibling);
         if (dev_dag_reaches_locked(child, target, depth + 1U) == TRUE) {
             return TRUE;
         }
     }
 
-    DEV_LIST_FOR_EACH(pos, &start->links_to_consumers) {
+    LIST_FOR_EACH(pos, &start->links_to_consumers) {
         device_link_t *link = CONTAINER_OF(pos, device_link_t, supplier_node);
         if (dev_dag_reaches_locked(link->consumer, target, depth + 1U) == TRUE) {
             return TRUE;
@@ -656,7 +656,7 @@ device_link_t *device_link_add(device_t *supplier, device_t *consumer, uint32 fl
     spin_lock_irqsave(&g_dev_tree_lock, &irq_flags);
 
     /* 1. 查重：若已存在同向边，直接按位合并标志并复用旧边 */
-    DEV_LIST_FOR_EACH(pos, &consumer->links_to_suppliers) {
+    LIST_FOR_EACH(pos, &consumer->links_to_suppliers) {
         device_link_t *existing = CONTAINER_OF(pos, device_link_t, consumer_node);
         if (existing->supplier == supplier) {
             existing->flags |= flags;
@@ -1333,7 +1333,7 @@ void driver_unregister(driver_t *drv) {
 
 /** 清除所有设备的内部三色拓扑排序标记（0=未访问, 1=访问中, 2=已完成） */
 static void device_pm_clear_marks(void) {
-    DEV_LIST_FOR_EACH(pos, &g_device_all_list) {
+    LIST_FOR_EACH(pos, &g_device_all_list) {
         device_t *dev = CONTAINER_OF(pos, device_t, all_node);
         dev->pm_mark = 0U;
     }
@@ -1389,7 +1389,7 @@ static int32 device_suspend_dfs(device_t *dev) {
     dev->pm_mark = 1U;
 
     /* 1. 先休眠纵向树上的全部子节点 */
-    DEV_LIST_FOR_EACH(pos, &dev->children) {
+    LIST_FOR_EACH(pos, &dev->children) {
         device_t *child = CONTAINER_OF(pos, device_t, sibling);
         int32 ret = device_suspend_dfs(child);
         if (ret != 0) {
@@ -1398,7 +1398,7 @@ static int32 device_suspend_dfs(device_t *dev) {
     }
 
     /* 2. 再休眠跨总线 DAG 下游消费者（带 DL_FLAG_PM_ORDER 标志） */
-    DEV_LIST_FOR_EACH(pos, &dev->links_to_consumers) {
+    LIST_FOR_EACH(pos, &dev->links_to_consumers) {
         device_link_t *link = CONTAINER_OF(pos, device_link_t, supplier_node);
         if ((link->flags & DL_FLAG_PM_ORDER) != 0U) {
             int32 ret = device_suspend_dfs(link->consumer);
@@ -1440,7 +1440,7 @@ static void device_resume_dfs(device_t *dev) {
     }
 
     /* 2. 再唤醒跨总线 DAG 上游供应者（例如 IOAPIC / IOMMU） */
-    DEV_LIST_FOR_EACH(pos, &dev->links_to_suppliers) {
+    LIST_FOR_EACH(pos, &dev->links_to_suppliers) {
         device_link_t *link = CONTAINER_OF(pos, device_link_t, consumer_node);
         if ((link->flags & DL_FLAG_PM_ORDER) != 0U) {
             device_resume_dfs(link->supplier);
@@ -1471,12 +1471,12 @@ static void device_shutdown_dfs(device_t *dev) {
     }
     dev->pm_mark = 1U;
 
-    DEV_LIST_FOR_EACH(pos, &dev->children) {
+    LIST_FOR_EACH(pos, &dev->children) {
         device_t *child = CONTAINER_OF(pos, device_t, sibling);
         device_shutdown_dfs(child);
     }
 
-    DEV_LIST_FOR_EACH(pos, &dev->links_to_consumers) {
+    LIST_FOR_EACH(pos, &dev->links_to_consumers) {
         device_link_t *link = CONTAINER_OF(pos, device_link_t, supplier_node);
         if ((link->flags & DL_FLAG_PM_ORDER) != 0U) {
             device_shutdown_dfs(link->consumer);
@@ -1499,7 +1499,7 @@ int32 device_suspend_all(void) {
 
     if (g_dag_link_count == 0U) {
         /* 快路径：无跨总线 DAG 边时，逆序扫描 g_device_all_list 即为严格子先于父 */
-        DEV_LIST_FOR_EACH_PREV_SAFE(pos, tmp, &g_device_all_list) {
+        LIST_FOR_EACH_PREV_SAFE(pos, tmp, &g_device_all_list) {
             device_t *dev = CONTAINER_OF(pos, device_t, all_node);
             if (dev->state != DEV_STATE_BOUND || dev->driver == NULL) {
                 continue;
@@ -1515,7 +1515,7 @@ int32 device_suspend_all(void) {
     } else {
         /* 存在跨总线 DAG 边：自动切换 DFS 拓扑保序 */
         device_pm_clear_marks();
-        DEV_LIST_FOR_EACH_PREV_SAFE(pos, tmp, &g_device_all_list) {
+        LIST_FOR_EACH_PREV_SAFE(pos, tmp, &g_device_all_list) {
             device_t *dev = CONTAINER_OF(pos, device_t, all_node);
             err = device_suspend_dfs(dev);
             if (err != 0) {
@@ -1543,7 +1543,7 @@ void device_resume_all(void) {
     }
 
     if (g_dag_link_count == 0U) {
-        DEV_LIST_FOR_EACH_SAFE(pos, tmp, &g_device_all_list) {
+        LIST_FOR_EACH_SAFE(pos, tmp, &g_device_all_list) {
             device_t *dev = CONTAINER_OF(pos, device_t, all_node);
             if (dev->state != DEV_STATE_SUSPENDED || dev->driver == NULL) {
                 continue;
@@ -1556,7 +1556,7 @@ void device_resume_all(void) {
         }
     } else {
         device_pm_clear_marks();
-        DEV_LIST_FOR_EACH_SAFE(pos, tmp, &g_device_all_list) {
+        LIST_FOR_EACH_SAFE(pos, tmp, &g_device_all_list) {
             device_t *dev = CONTAINER_OF(pos, device_t, all_node);
             device_resume_dfs(dev);
         }
@@ -1574,13 +1574,13 @@ void device_shutdown_all(void) {
     }
 
     if (g_dag_link_count == 0U) {
-        DEV_LIST_FOR_EACH_PREV_SAFE(pos, tmp, &g_device_all_list) {
+        LIST_FOR_EACH_PREV_SAFE(pos, tmp, &g_device_all_list) {
             device_t *dev = CONTAINER_OF(pos, device_t, all_node);
             device_invoke_shutdown(dev);
         }
     } else {
         device_pm_clear_marks();
-        DEV_LIST_FOR_EACH_PREV_SAFE(pos, tmp, &g_device_all_list) {
+        LIST_FOR_EACH_PREV_SAFE(pos, tmp, &g_device_all_list) {
             device_t *dev = CONTAINER_OF(pos, device_t, all_node);
             device_shutdown_dfs(dev);
         }
@@ -1619,7 +1619,7 @@ static void device_dump_node_recursive(const device_t *dev, uint32 depth) {
             (int32)dev->ref_count);
 
     /* 若该设备存在跨总线 DAG 上游依赖，缩进附注打印 */
-    DEV_LIST_FOR_EACH(lpos, &dev->links_to_suppliers) {
+    LIST_FOR_EACH(lpos, &dev->links_to_suppliers) {
         const device_link_t *link = CONTAINER_OF(lpos, device_link_t, consumer_node);
         for (uint32 i = 0U; i <= depth; i++) {
             PR_INFO("  ");
@@ -1627,7 +1627,7 @@ static void device_dump_node_recursive(const device_t *dev, uint32 depth) {
         PR_INFO("  -> depends on '%s'\n", link->supplier->name);
     }
 
-    DEV_LIST_FOR_EACH(pos, &dev->children) {
+    LIST_FOR_EACH(pos, &dev->children) {
         const device_t *child = CONTAINER_OF(pos, device_t, sibling);
         device_dump_node_recursive(child, depth + 1U);
     }
@@ -1655,7 +1655,7 @@ void bus_dump_all(void) {
     uint64 irq_flags;
     spin_lock_irqsave(&g_dev_tree_lock, &irq_flags);
     PR_INFO("========== Registered Buses ==========\n");
-    DEV_LIST_FOR_EACH(pos, &g_bus_list) {
+    LIST_FOR_EACH(pos, &g_bus_list) {
         const bus_t *bus = CONTAINER_OF(pos, bus_t, bus_node);
         PR_INFO("  bus '%s': devices=%d, drivers=%d\n",
                 bus->name, (int32)bus->dev_count, (int32)bus->drv_count);
@@ -1672,7 +1672,7 @@ void device_class_dump_all(void) {
     uint64 irq_flags;
     spin_lock_irqsave(&g_dev_tree_lock, &irq_flags);
     PR_INFO("========== Registered Device Classes ==========\n");
-    DEV_LIST_FOR_EACH(pos, &g_class_list) {
+    LIST_FOR_EACH(pos, &g_class_list) {
         const device_class_t *cls = CONTAINER_OF(pos, device_class_t, class_node);
         PR_INFO("  class '%s': devices=%d\n", cls->name, (int32)cls->dev_count);
     }

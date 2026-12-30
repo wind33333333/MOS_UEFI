@@ -63,28 +63,6 @@
  */
 #define DEV_ERR_PROBE_DEFER     (-517)
 
-/**
- * @brief 正向只读遍历双向链表
- * @note  循环体内部绝对禁止删除 pos 节点；如需删除请改用 DEV_LIST_FOR_EACH_SAFE。
- */
-#define DEV_LIST_FOR_EACH(pos, head) \
-    for (list_head_t *(pos) = (head)->next; (pos) != (head); (pos) = (pos)->next)
-
-/**
- * @brief 正向安全遍历双向链表（提前暂存后继节点 tmp，允许在循环内安全摘除 pos）
- */
-#define DEV_LIST_FOR_EACH_SAFE(pos, tmp, head) \
-    for (list_head_t *(pos) = (head)->next, *(tmp) = (pos)->next; \
-         (pos) != (head); \
-         (pos) = (tmp), (tmp) = (pos)->next)
-
-/**
- * @brief 逆向安全遍历双向链表（从尾到头推进，专用于 S3 逆序休眠、关机静默与回滚）
- */
-#define DEV_LIST_FOR_EACH_PREV_SAFE(pos, tmp, head) \
-    for (list_head_t *(pos) = (head)->prev, *(tmp) = (pos)->prev; \
-         (pos) != (head); \
-         (pos) = (tmp), (tmp) = (pos)->prev)
 
 /* =========================================================================
  * 2. 通用硬件资源描述、设备状态机与跨总线依赖边（DAG）标志
