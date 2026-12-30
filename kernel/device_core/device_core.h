@@ -106,7 +106,7 @@ typedef enum {
     DEV_STATE_BOUND        = 2, /* 已与某驱动完成 match + probe 绑定，处于正常工作态 */
     DEV_STATE_SUSPENDED    = 3, /* 已执行 suspend 回调进入 S3 低功耗休眠态 */
     DEV_STATE_REMOVING     = 4  /* 正在注销/热拔出，拒绝新子设备挂载与新驱动绑定 */
-} device_state_t;
+} device_state_e;
 
 /* 跨总线依赖边（device_link_t）行为标志位 */
 #define DL_FLAG_PM_ORDER        (1U << 0) /* 电源管理与关机保序：supplier 先唤醒、晚休眠/关机 */
@@ -235,9 +235,9 @@ typedef struct driver_t {
  * @brief 全局通用设备节点基类（第 1 层基类，所有总线设备均须内嵌此结构）
  */
 typedef struct device_t {
-    char8                  name[DEVICE_NAME_MAX]; /* 设备实例名（如 "ioapic0", "hpet0", "0000:00:14.0"） */
+    char                   name[DEVICE_NAME_MAX]; /* 设备实例名（如 "ioapic0", "hpet0", "0000:00:14.0"） */
     uint32                 id;                    /* 全局唯一递增设备 ID（0 保留给虚拟根节点 root） */
-    device_state_t         state;                 /* 当前生命周期状态（DEV_STATE_*） */
+    device_state_e         state;                 /* 当前生命周期状态（DEV_STATE_*） */
     uint8                  pm_mark;               /* 内部 S3/关机 DAG 拓扑排序临时三色标记（0/1/2） */
     uint32                 lock;                  /* 单设备级状态与绑定保护自旋锁 */
     volatile uint32        ref_count;             /* 原子引用计数（归零时自动调用 release 析构防 UAF） */
@@ -269,7 +269,7 @@ typedef struct device_t {
     void                  *iommu_domain;          /* 预留：Intel VT-d / AMD-Vi DMA 重映射域句柄 */
 
     /**
-     * @brief 驱动私有运行时上下文指针（组合关系，对齐 Linux struct device.driver_data）
+     * @brief 驱动私有运行时上下文指针
      *
      * 设计理由：
      *   1. 下沉到基类 device_t 后，suspend/resume/shutdown 等只收 device_t* 的通用回调
