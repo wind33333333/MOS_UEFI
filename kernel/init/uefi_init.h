@@ -367,7 +367,7 @@ EFI_STATUS
 typedef
 EFI_STATUS
 (EFIAPI *EFI_GET_VARIABLE)(
-  IN     char16                      *VariableName,
+  IN     uint16                      *VariableName,
   IN     EFI_GUID                    *VendorGuid,
   OUT    uint32                      *Attributes     OPTIONAL,
   IN OUT UINTN                       *DataSize,
@@ -408,7 +408,7 @@ typedef
 EFI_STATUS
 (EFIAPI *EFI_GET_NEXT_VARIABLE_NAME)(
   IN OUT UINTN                    *VariableNameSize,
-  IN OUT char16                   *VariableName,
+  IN OUT uint16                   *VariableName,
   IN OUT EFI_GUID                 *VendorGuid
   );
 
@@ -452,7 +452,7 @@ EFI_STATUS
 typedef
 EFI_STATUS
 (EFIAPI *EFI_SET_VARIABLE)(
-  IN  char16                       *VariableName,
+  IN  uint16                       *VariableName,
   IN  EFI_GUID                     *VendorGuid,
   IN  uint32                       Attributes,
   IN  UINTN                        DataSize,
