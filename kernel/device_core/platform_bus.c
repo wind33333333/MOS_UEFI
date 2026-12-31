@@ -14,43 +14,12 @@
  *   4. 提供标准化的硬件资源查询接口 platform_get_resource()。
  */
 
-/* =========================================================================
- * 1. 内部辅助函数与 Platform 总线匹配算法
- * ========================================================================= */
-
-/**
- * @brief 比较两个 C 字符串是否完全相等（零外部 libc 依赖）
- */
-static boolean plat_str_equal(const char8 *a, const char8 *b) {
-    if (a == NULL || b == NULL) {
-        return FALSE;
-    }
-    while (*a != '\0' && *b != '\0') {
-        if (*a != *b) {
-            return FALSE;
-        }
-        a++;
-        b++;
-    }
-    return (*a == *b) ? TRUE : FALSE;
-}
-
-/**
- * @brief 轻量字节拷贝（零外部 libc 依赖，用于拷贝 resources 与 platform_data）
- */
-static void plat_mem_copy(void *dst, const void *src, uint64 len) {
-    uint8       *d = (uint8 *)dst;
-    const uint8 *s = (const uint8 *)src;
-    for (uint64 i = 0ULL; i < len; i++) {
-        d[i] = s[i];
-    }
-}
 
 /**
  * @brief 将字节偏移向上对齐至 8 字节边界（保证拷贝后的 platform_data 满足 64 位自然对齐）
  */
 static inline uint64 plat_align_up8(uint64 val) {
-    return (val + 7ULL) & ~7ULL;
+    return align_up(val,8);
 }
 
 /**
@@ -93,7 +62,7 @@ static boolean platform_bus_match(device_t *dev, driver_t *drv) {
     /* 1. 优先遍历驱动兼容表（支持同一驱动匹配多种硬件变体） */
     if (pdrv->match_table != NULL) {
         for (uint32 i = 0U; pdrv->match_table[i] != NULL; i++) {
-            if (plat_str_equal(dev_key, pdrv->match_table[i]) == TRUE) {
+            if (asm_str_equal(dev_key, pdrv->match_table[i]) == TRUE) {
                 return TRUE;
             }
         }
@@ -101,7 +70,7 @@ static boolean platform_bus_match(device_t *dev, driver_t *drv) {
     }
 
     /* 2. 兜底回退：按名称精确匹配 */
-    return plat_str_equal(dev_key, drv->name);
+    return asm_str_equal(dev_key, drv->name);
 }
 
 /* =========================================================================
@@ -164,7 +133,7 @@ platform_device_t *platform_device_alloc(const char8          *compatible,
     /* 1. 拷贝硬件资源描述符数组至设备头之后 */
     if (res_bytes > 0ULL) {
         dev_resource_t *res_dst = (dev_resource_t *)(raw + head_size);
-        plat_mem_copy(res_dst, resources, (uint64)num_resources * (uint64)sizeof(dev_resource_t));
+        asm_mem_cpy(res_dst, resources, (uint64)num_resources * (uint64)sizeof(dev_resource_t));
         pdev->resources     = res_dst;
         pdev->num_resources = num_resources;
     }
@@ -172,7 +141,7 @@ platform_device_t *platform_device_alloc(const char8          *compatible,
     /* 2. 拷贝固件只读平台元数据至资源数组之后 */
     if (data_bytes > 0ULL) {
         void *data_dst = (void *)(raw + head_size + res_bytes);
-        plat_mem_copy(data_dst, plat_data, plat_data_size);
+        asm_mem_cpy(data_dst, plat_data, plat_data_size);
         pdev->platform_data = data_dst;
     }
 

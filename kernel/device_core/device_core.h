@@ -89,7 +89,7 @@ typedef struct {
     uint32              flags; /* 资源属性位掩码（如 WC/UC 缓存属性、电平/边沿触发标志） */
     uint64              start; /* 区间起始物理地址或起始中断号 */
     uint64              end;   /* 区间结束物理地址或结束中断号（单点资源时 end == start） */
-    const char8        *name;  /* 可读资源标签（用于调试与日志打印，如 "ioapic-mmio"） */
+    const char        *name;  /* 可读资源标签（用于调试与日志打印，如 "ioapic-mmio"） */
 } dev_resource_t;
 
 /**

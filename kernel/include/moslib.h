@@ -704,7 +704,7 @@ static inline uint64 asm_strnlen(const char8 *str, uint64 max_len) {
  * @param count 目标缓冲区总字节大小（含末尾 '\0' 占位）
  * @return int64 成功未截断返回实际拷贝字节数（不含 '\0'）；参数非法或发生截断返回 -1
  */
-static inline int64 asm_strscpy(char8 *dest, const char8 *src, uint64 count) {
+static inline int64 asm_strscpy(char *dest, const char *src, uint64 count) {
     if (dest == NULL || count == 0ULL) {
         return -1LL;
     }
@@ -713,8 +713,8 @@ static inline int64 asm_strscpy(char8 *dest, const char8 *src, uint64 count) {
         return -1LL;
     }
 
-    char8       *d     = dest;
-    const char8 *s     = src;
+    char       *d     = dest;
+    const char *s     = src;
     uint64       avail = count - 1ULL; /* 为末尾 '\0' 强制预留 1 字节 */
     int64        res;
 
