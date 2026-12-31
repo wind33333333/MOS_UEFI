@@ -349,7 +349,7 @@ void device_put(device_t *dev);
 int32 bus_register(bus_t *bus);
 
 /** 按总线名称查找已注册的总线对象（未找到返回 NULL） */
-bus_t *bus_find_by_name(const char8 *name);
+bus_t *bus_find_by_name(const char *name);
 
 /** 无锁安全遍历指定总线上的全部设备（双节点引用保活防放锁断链；fn 返回非 0 时提前终止） */
 int32 bus_for_each_device(bus_t *bus, int32 (*fn)(device_t *dev, void *ctx), void *ctx);
@@ -360,7 +360,7 @@ int32 bus_for_each_device(bus_t *bus, int32 (*fn)(device_t *dev, void *ctx), voi
 int32 device_class_register(device_class_t *cls);
 
 /** 按名称查找已注册的功能设备类（未找到返回 NULL） */
-device_class_t *device_class_find_by_name(const char8 *name);
+device_class_t *device_class_find_by_name(const char *name);
 
 /** 将设备挂入指定功能类（若原属其他类则先摘除；成功触发 cls->dev_added） */
 int32 device_attach_class(device_t *dev, device_class_t *cls);
@@ -389,7 +389,7 @@ void device_link_del(device_link_t *link);
 /* -------------------- 5.5 设备与驱动注册 / 注销 / 自动匹配闭环 -------------------- */
 
 /** 初始化 device_t 基础字段（链表头、ref_count=1、state=UNREGISTERED、numa_node=-1） */
-void device_init_struct(device_t *dev, const char8 *name, device_t *parent, bus_t *bus);
+void device_init_struct(device_t *dev, const char *name, device_t *parent, bus_t *bus);
 
 /** 注册设备至全局树与所属总线，并在无锁上下文中自动触发总线 match -> probe 绑定 */
 int32 device_register(device_t *dev);

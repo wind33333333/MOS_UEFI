@@ -12,8 +12,8 @@
 /**
  * @brief 精确判定 12 字节 CPUID 厂商字符串是否为 "AuthenticAMD"（零外部库依赖）
  */
-static inline boolean cpu_is_vendor_amd(const char8 vendor[13]) {
-    static const char8 amd_sig[12] = {
+static inline boolean cpu_is_vendor_amd(const char vendor[13]) {
+    static const char amd_sig[12] = {
         'A', 'u', 't', 'h', 'e', 'n', 't', 'i', 'c', 'A', 'M', 'D'
     };
     for (uint32 i = 0U; i < 12U; i++) {

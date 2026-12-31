@@ -125,7 +125,7 @@ typedef struct {
 typedef struct {
     uint8  major_bcd;           // 协议主版本（DW0[31:24]，常见 0x02=USB2，0x03=USB3.x）
     uint8  minor_bcd;           // 协议次版本（DW0[23:16]，如 0x10=USB3.1 等）
-    char8  name[4];             // 协议名字符串（DW1，常见 "USB " = 0x20425355）
+    char  name[4];             // 协议名字符串（DW1，常见 "USB " = 0x20425355）
     uint16 proto_defined;       // 协议自定义字段（DW2[27:16]，USB2/USB3 各自有含义）
     uint8  port_first;          // 覆盖端口起始号（DW2[7:0]，1-based）
     uint8  port_count;          // 连续覆盖端口数量（DW2[15:8]）

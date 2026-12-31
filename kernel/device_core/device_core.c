@@ -124,7 +124,7 @@ int32 bus_register(bus_t *bus) {
 /**
  * @brief 按总线名称查找已注册的 bus_t 指针
  */
-bus_t *bus_find_by_name(const char8 *name) {
+bus_t *bus_find_by_name(const char *name) {
     if (name == NULL) {
         return NULL;
     }
@@ -272,7 +272,7 @@ int32 device_class_register(device_class_t *cls) {
 /**
  * @brief 按名称查找已注册的跨总线功能类
  */
-device_class_t *device_class_find_by_name(const char8 *name) {
+device_class_t *device_class_find_by_name(const char *name) {
     if (name == NULL) {
         return NULL;
     }
@@ -880,7 +880,7 @@ static void device_try_attach_driver(device_t *dev) {
  * @param parent 父设备指针（传 NULL 表示挂载至全局虚拟根 root）
  * @param bus    归属总线指针（可为 NULL）
  */
-void device_init_struct(device_t *dev, const char8 *name, device_t *parent, bus_t *bus) {
+void device_init_struct(device_t *dev, const char *name, device_t *parent, bus_t *bus) {
     if (dev == NULL) {
         return;
     }

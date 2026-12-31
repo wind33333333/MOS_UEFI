@@ -34,7 +34,7 @@
  */
 typedef struct {
     device_t        dev;           /* 内嵌通用设备基类（挂接树、总线、功能类与 DAG 依赖边） */
-    const char8    *compatible;    /* 平台兼容标识字符串（如 "x86,ioapic", "x86,hpet", "ns16550a"） */
+    const char    *compatible;    /* 平台兼容标识字符串（如 "x86,ioapic", "x86,hpet", "ns16550a"） */
     dev_resource_t *resources;     /* 指向该设备拥有的硬件资源数组（MMIO / IO Port / IRQ） */
     uint32          num_resources; /* resources 数组的有效条目总数 */
     void           *platform_data; /* 可选：固件表解析出的只读平台元数据（如 IOAPIC gsi_base） */
@@ -45,7 +45,7 @@ typedef struct {
  */
 typedef struct {
     driver_t            drv;         /* 内嵌通用驱动基类（包含 probe/remove/suspend/resume/shutdown） */
-    const char8 *const *match_table; /* 以 NULL 结尾的 compatible 字符串匹配表（可置 NULL 退回按名匹配） */
+    const char *const *match_table; /* 以 NULL 结尾的 compatible 字符串匹配表（可置 NULL 退回按名匹配） */
 } platform_driver_t;
 
 /** 全局唯一平台总线实例（在 platform_bus.c 中定义，由 device_core_init() 注册） */
@@ -99,7 +99,7 @@ int32 platform_bus_init(void);
  * @param plat_data_size plat_data 字节大小
  * @return platform_device_t* 分配成功返回设备指针，失败返回 NULL
  */
-platform_device_t *platform_device_alloc(const char8          *compatible,
+platform_device_t *platform_device_alloc(const char          *compatible,
                                          const dev_resource_t *resources,
                                          uint32                num_resources,
                                          const void           *plat_data,
@@ -119,7 +119,7 @@ void platform_device_free(platform_device_t *pdev);
  * @return int32 注册成功返回 0，参数非法或注册失败返回 -1
  * @note  本函数会自动保留调用方（或 platform_device_alloc）预先设置的 dev.release 回调。
  */
-int32 platform_device_register(platform_device_t *pdev, const char8 *name, device_t *parent);
+int32 platform_device_register(platform_device_t *pdev, const char *name, device_t *parent);
 
 /** 注销平台设备（级联卸载子设备、清理 DAG 边、摘功能类、调用 remove 并释放引用） */
 void platform_device_unregister(platform_device_t *pdev);

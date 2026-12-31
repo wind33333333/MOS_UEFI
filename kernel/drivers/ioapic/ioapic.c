@@ -390,7 +390,7 @@ void ioapic_resume(void) {
  * ========================================================================= */
 
 /** 平台总线兼容性匹配表（以 NULL 结尾） */
-static const char8 *const g_ioapic_match_table[] = {
+static const char *const g_ioapic_match_table[] = {
     IOAPIC_COMPATIBLE_STR,
     NULL
 };

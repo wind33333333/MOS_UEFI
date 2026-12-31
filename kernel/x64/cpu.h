@@ -27,8 +27,8 @@ typedef struct {
 } cpu_core_t;
 
 typedef struct {
-    char8           manufacturer_name[13];  /* 厂商字符串 (如 "AuthenticAMD\0" / "GenuineIntel\0") */
-    char8           model_name[49];         /* 处理器品牌型号字符串 */
+    char           manufacturer_name[13];  /* 厂商字符串 (如 "AuthenticAMD\0" / "GenuineIntel\0") */
+    char           model_name[49];         /* 处理器品牌型号字符串 */
     uint32          fundamental_mhz;        /* 标称基础主频 (MHz) */
     uint32          maximum_mhz;            /* 最大睿频 (MHz) */
     uint32          bus_mhz;                /* 总线基准频率 (MHz) */

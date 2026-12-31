@@ -22,18 +22,18 @@
 /**
  * @brief 生成可读实例名（如 "ioapic0", "ioapic1"，零 snprintf 依赖）
  */
-static void ioapic_format_name(char8 *buf, uint32 idx) {
-    const char8 *prefix = "ioapic";
+static void ioapic_format_name(char *buf, uint32 idx) {
+    const char *prefix = "ioapic";
     uint32 p = 0U;
     while (prefix[p] != '\0') {
         buf[p] = prefix[p];
         p++;
     }
     if (idx < 10U) {
-        buf[p++] = (char8)('0' + idx);
+        buf[p++] = (char)('0' + idx);
     } else {
-        buf[p++] = (char8)('0' + ((idx / 10U) % 10U));
-        buf[p++] = (char8)('0' + (idx % 10U));
+        buf[p++] = (char)('0' + ((idx / 10U) % 10U));
+        buf[p++] = (char)('0' + (idx % 10U));
     }
     buf[p] = '\0';
 }
@@ -95,7 +95,7 @@ void ioapic_init(void) {
             while (1) asm_hlt();
         }
 
-        char8 dev_name[DEVICE_NAME_MAX];
+        char dev_name[DEVICE_NAME_MAX];
         ioapic_format_name(dev_name, idx);
 
         /* 3.4 注册至 platform_bus（父节点传 NULL 挂入 root），自动触发 ioapic_plat_probe() */

@@ -9,8 +9,8 @@ extern uint32 g_xsdt_count;
 /**
  * @brief 校验 RSDP 的 8 字节魔法签名 "RSD PTR "（零外部库依赖）
  */
-static boolean acpi_check_rsdp_signature(const char8 sig[8]) {
-    static const char8 expected[8] = { 'R', 'S', 'D', ' ', 'P', 'T', 'R', ' ' };
+static boolean acpi_check_rsdp_signature(const char sig[8]) {
+    static const char expected[8] = { 'R', 'S', 'D', ' ', 'P', 'T', 'R', ' ' };
     for (uint32 i = 0U; i < 8U; i++) {
         if (sig[i] != expected[i]) {
             return FALSE;
@@ -22,11 +22,11 @@ static boolean acpi_check_rsdp_signature(const char8 sig[8]) {
 /**
  * @brief 将 32 位小端 ACPI 表签名解码为可读的 4 字符 NUL 结尾字符串（供日志打印）
  */
-static inline void acpi_sig_to_str(uint32 signature, char8 out[5]) {
-    out[0] = (char8)((signature >> 0)  & 0xFFU);
-    out[1] = (char8)((signature >> 8)  & 0xFFU);
-    out[2] = (char8)((signature >> 16) & 0xFFU);
-    out[3] = (char8)((signature >> 24) & 0xFFU);
+static inline void acpi_sig_to_str(uint32 signature, char out[5]) {
+    out[0] = (char)((signature >> 0)  & 0xFFU);
+    out[1] = (char)((signature >> 8)  & 0xFFU);
+    out[2] = (char)((signature >> 16) & 0xFFU);
+    out[3] = (char)((signature >> 24) & 0xFFU);
     out[4] = '\0';
 }
 
@@ -95,7 +95,7 @@ void acpi_init(void) {
         }
 
         const acpi_header_t *table = (const acpi_header_t *)pa_to_va(table_phys);
-        char8 sig_str[5];
+        char sig_str[5];
         acpi_sig_to_str(table->signature, sig_str);
 
         if (table->length < sizeof(acpi_header_t)) {

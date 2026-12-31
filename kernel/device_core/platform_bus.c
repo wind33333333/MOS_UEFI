@@ -55,7 +55,7 @@ static boolean platform_bus_match(device_t *dev, driver_t *drv) {
     platform_device_t *pdev = to_platform_device(dev);
     platform_driver_t *pdrv = CONTAINER_OF(drv, platform_driver_t, drv);
 
-    const char8 *dev_key = (pdev->compatible != NULL && pdev->compatible[0] != '\0')
+    const char *dev_key = (pdev->compatible != NULL && pdev->compatible[0] != '\0')
                          ? pdev->compatible
                          : dev->name;
 
@@ -105,7 +105,7 @@ int32 platform_bus_init(void) {
  * 连续内存布局（全部按 8 字节边界自然对齐）：
  *   [ platform_device_t | dev_resource_t[num_resources] | platform_data (plat_data_size) ]
  */
-platform_device_t *platform_device_alloc(const char8          *compatible,
+platform_device_t *platform_device_alloc(const char          *compatible,
                                          const dev_resource_t *resources,
                                          uint32                num_resources,
                                          const void           *plat_data,
@@ -165,7 +165,7 @@ void platform_device_free(platform_device_t *pdev) {
  *   platform_device_alloc()（或调用方）预先设置的 release 析构回调，初始化完毕后安全回填，
  *   确保即便 probe() 内部发生异常或立即注销，对象析构回调也始终有效。
  */
-int32 platform_device_register(platform_device_t *pdev, const char8 *name, device_t *parent) {
+int32 platform_device_register(platform_device_t *pdev, const char *name, device_t *parent) {
     if (pdev == NULL || name == NULL || name[0] == '\0') {
         PR_ERROR("[PLATFORM] platform_device_register failed: invalid args.\n");
         return -1;

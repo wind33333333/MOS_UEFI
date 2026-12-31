@@ -15,8 +15,8 @@ typedef struct {
     uint32 length;           /* 整张表的总字节长度（含本 36 字节表头） */
     uint8  revision;         /* 表修订版本号 */
     uint8  checksum;         /* 全表所有字节求和的低 8 位必须为 0 */
-    char8  oem_id[6];        /* OEM 厂商标识 */
-    char8  oem_table_id[8];  /* OEM 表标识 */
+    char  oem_id[6];        /* OEM 厂商标识 */
+    char  oem_table_id[8];  /* OEM 表标识 */
     uint32 oem_revision;     /* OEM 修订版本号 */
     uint32 creator_id;       /* 生成工具厂商 ID */
     uint32 creator_revision; /* 生成工具修订版本号 */
@@ -41,9 +41,9 @@ typedef struct {
  * @brief ACPI 根目录指针（Root System Description Pointer，v1 为 20 B，v2+ 为 36 B）
  */
 typedef struct {
-    char8  signature[8];      /* 固定为 "RSD PTR " */
+    char  signature[8];      /* 固定为 "RSD PTR " */
     uint8  checksum;          /* ACPI 1.0 前 20 字节校验和 */
-    char8  oem_id[6];         /* OEM 标识 */
+    char  oem_id[6];         /* OEM 标识 */
     uint8  revision;          /* 版本号：0 = ACPI 1.0，>= 2 = ACPI 2.0+（含 XSDT） */
     uint32 rsdt_address;      /* 32 位 RSDT 物理地址（旧版兼容） */
 
@@ -370,7 +370,7 @@ typedef struct {
     uint16 length;
     uint8  reserved[3];
     uint8  acpi_device_number; /* 设备编号 */
-    char8  object_name[];      /* 以 NUL 结尾的 ACPI 命名空间对象路径 */
+    char  object_name[];      /* 以 NUL 结尾的 ACPI 命名空间对象路径 */
 } dmar_andd_t;
 
 /**

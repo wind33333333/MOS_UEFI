@@ -353,7 +353,7 @@ int32 hpet_interrupt_handler(cpu_registers_t *regs, void *dev_id) {
  * ========================================================================= */
 
 /** 平台总线兼容性匹配表（以 NULL 结尾） */
-static const char8 *const g_hpet_match_table[] = {
+static const char *const g_hpet_match_table[] = {
     HPET_COMPATIBLE_STR,
     NULL
 };

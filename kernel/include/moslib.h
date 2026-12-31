@@ -11,7 +11,6 @@
 
 typedef unsigned char uint8;
 typedef uint8 boolean;
-typedef uint8 char8;
 typedef unsigned short uint16;
 typedef uint16 char16;
 typedef unsigned int uint32;
@@ -640,7 +639,7 @@ static inline uint64 asm_forward_find_qword(void *address,uint64 count,uint64 va
  * @param str 只读源字符串指针
  * @return uint64 字符串字节长度；str 为 NULL 时安全返回 0
  */
-static inline uint64 asm_strlen(const char8 *str) {
+static inline uint64 asm_strlen(const char *str) {
     if (str == NULL) {
         return 0ULL;
     }
@@ -666,12 +665,12 @@ static inline uint64 asm_strlen(const char8 *str) {
  * @param max_len 允许扫描的最大字节数
  * @return uint64 若前 max_len 字节内存在 '\0' 则返回其长度，否则返回 max_len；NULL 返回 0
  */
-static inline uint64 asm_strnlen(const char8 *str, uint64 max_len) {
+static inline uint64 asm_strnlen(const char *str, uint64 max_len) {
     if (str == NULL || max_len == 0ULL) {
         return 0ULL;
     }
 
-    const char8 *p   = str;
+    const char *p   = str;
     uint64       rem = max_len;
     __asm__ __volatile__(
         "cld\n\t"
@@ -757,14 +756,14 @@ static inline int64 asm_strscpy(char *dest, const char *src, uint64 count) {
  *
  * @param dest 目标缓冲区指针
  * @param src  只读源字符串指针
- * @return char8* 始终返回原始目标基址 dest；任一参数为 NULL 或同址拷贝直接安全返回
+ * @return char* 始终返回原始目标基址 dest；任一参数为 NULL 或同址拷贝直接安全返回
  */
-static inline char8 *asm_strcpy(char8 *dest, const char8 *src) {
+static inline char *asm_strcpy(char *dest, const char *src) {
     if (dest == NULL || src == NULL || dest == src) {
         return dest;
     }
 
-    char8 *d = dest; /* 使用临时游标递增，保证最终返回原始 dest */
+    char *d = dest; /* 使用临时游标递增，保证最终返回原始 dest */
     __asm__ __volatile__(
         "cld\n\t"
         "1:\n\t"
@@ -786,14 +785,14 @@ static inline char8 *asm_strcpy(char8 *dest, const char8 *src) {
  * @param dest  目标缓冲区指针
  * @param src   只读源字符串指针
  * @param count 精确写入的总字节数（0 时安全空操作）
- * @return char8* 始终返回原始目标基址 dest
+ * @return char* 始终返回原始目标基址 dest
  */
-static inline char8 *asm_strncpy(char8 *dest, const char8 *src, uint64 count) {
+static inline char *asm_strncpy(char *dest, const char *src, uint64 count) {
     if (dest == NULL || src == NULL || count == 0ULL) {
         return dest;
     }
 
-    char8 *d = dest;
+    char *d = dest;
     __asm__ __volatile__(
         "cld\n\t"
         "1:\n\t"
@@ -821,14 +820,14 @@ static inline char8 *asm_strncpy(char8 *dest, const char8 *src, uint64 count) {
  *
  * @param dest 目标缓冲区指针（须已有 '\0' 结尾且剩余空间充足）
  * @param src  待追加的源字符串指针
- * @return char8* 始终返回原始目标基址 dest
+ * @return char* 始终返回原始目标基址 dest
  */
-static inline char8 *asm_strcat(char8 *dest, const char8 *src) {
+static inline char *asm_strcat(char *dest, const char *src) {
     if (dest == NULL || src == NULL) {
         return dest;
     }
 
-    char8  *d       = dest;
+    char  *d       = dest;
     uint8   al_val  = 0U;
     uint64  rcx_cnt = ~0ULL;
 
@@ -860,7 +859,7 @@ static inline char8 *asm_strcat(char8 *dest, const char8 *src) {
  * 空指针约定：双 NULL 或同指针返回 0；仅左空返回 -1；仅右空返回 1。
  * @note  总线匹配或名称判等时若不希望双 NULL 视作相等，请使用 asm_str_equal()。
  */
-static inline int32 asm_strcmp(const char8 *first, const char8 *second) {
+static inline int32 asm_strcmp(const char *first, const char *second) {
     if (first == second) {
         return 0;
     }
@@ -904,7 +903,7 @@ static inline int32 asm_strcmp(const char8 *first, const char8 *second) {
  * @param count  最大比较字节数（0 时直接返回 0）
  * @return int32 前 count 字节相等返回 0，否则返回 -1 或 1
  */
-static inline int32 asm_strncmp(const char8 *first, const char8 *second, uint64 count) {
+static inline int32 asm_strncmp(const char *first, const char *second, uint64 count) {
     if (count == 0ULL || first == second) {
         return 0;
     }
@@ -950,7 +949,7 @@ static inline int32 asm_strncmp(const char8 *first, const char8 *second, uint64 
  *
  * @return boolean 两串均非 NULL 且内容完全一致返回 TRUE；任一为 NULL 或内容不同均返回 FALSE
  */
-static inline boolean asm_str_equal(const char8 *a, const char8 *b) {
+static inline boolean asm_str_equal(const char *a, const char *b) {
     if (a == NULL || b == NULL) {
         return FALSE;
     }
