@@ -227,7 +227,7 @@ extern vm_space_t kernel_space;
  * @param clone_kernel 为 TRUE 时自动拷贝当前活跃 CR3 的高半区内核页表项（索引 256..511）
  * @return vm_status_e 成功返回 VM_SUCCESS，参数非法或 OOM 返回对应错误码
  */
-vm_status_e vm_space_init(vm_space_t *space, uint8 level, boolean clone_kernel);
+vm_status_e vm_space_init(vm_space_t *space, uint8 level, bool clone_kernel);
 
 /**
  * @brief 销毁虚拟地址空间：释放全部用户态低半区映射、物理页与顶层根页表

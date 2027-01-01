@@ -518,7 +518,7 @@ void acpi_init(void);
 void acpi_subtable_cache_init(void);
 
 /** 计算任意 ACPI 表的 8 位校验和（全表字节和低 8 位为 0 返回 TRUE） */
-boolean acpi_verify_checksum(const void *table, uint32 length);
+bool acpi_verify_checksum(const void *table, uint32 length);
 
 /** 按 4 字节签名与序号按需查找一级 ACPI 静态表（零动态分配，不重复算校验和） */
 void *acpi_get_table(uint32 signature, uint32 index);

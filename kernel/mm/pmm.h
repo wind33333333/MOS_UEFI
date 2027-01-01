@@ -15,7 +15,7 @@
  * ========================================================================= */
 
 /* 查询 Buddy 物理页分配器是否已正式上线接管 */
-boolean pmm_is_buddy_ready(void);
+bool pmm_is_buddy_ready(void);
 
 /*
  * 通知 PMM 门面切换至 Buddy 模式：

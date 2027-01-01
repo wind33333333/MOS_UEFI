@@ -17,7 +17,14 @@ typedef unsigned int uint32;
 typedef signed int int32;
 typedef unsigned long long  uint64;
 typedef signed long long int64;
-typedef uint8 boolean;
+typedef _Bool bool;
+#define FALSE 0
+#define TRUE 1
+
+#define BOCHS_DG()    __asm__ __volatile__ ("xchg %%bx,%%bx \n\t":: :);
+
+#define NULL ((void *)0)
+
 
 extern char _start[];
 extern char _start_init_text[];
@@ -44,11 +51,6 @@ extern uint64 tmp_pml4t[];
 extern uint64 tmp_pml5t[];
 extern uint8 tmp_paging_level;
 
-#define BOCHS_DG()    __asm__ __volatile__ ("xchg %%bx,%%bx \n\t":: :);
-
-#define NULL ((void *)0)
-#define FALSE 0
-#define TRUE 1
 
 //取通过结构成员偏移量
 #define OFFSETOF(type, member) ((uint8*)&((type*)0)->member)
@@ -124,8 +126,8 @@ static inline uint64 asm_btr(uint64 var,uint64 nr) {
 }
 
 //位测试
-static inline boolean asm_bt(uint64 var,uint64 nr) {
-    boolean cf;
+static inline bool asm_bt(uint64 var,uint64 nr) {
+    bool cf;
     __asm__ __volatile__(
         "btq   %1, %2  \n\t"
         "setc  %0      \n\t"
@@ -946,9 +948,9 @@ static inline int32 asm_strncmp(const char *first, const char *second, uint64 co
 /**
  * @brief 内核专用安全字符串判等（专用于总线 match / 设备名 / 兼容字符串匹配）
  *
- * @return boolean 两串均非 NULL 且内容完全一致返回 TRUE；任一为 NULL 或内容不同均返回 FALSE
+ * @return bool 两串均非 NULL 且内容完全一致返回 TRUE；任一为 NULL 或内容不同均返回 FALSE
  */
-static inline boolean asm_str_equal(const char *a, const char *b) {
+static inline bool asm_str_equal(const char *a, const char *b) {
     if (a == NULL || b == NULL) {
         return FALSE;
     }
@@ -1073,7 +1075,7 @@ int32 strncpy_from_user(char *kdst,const char *usrc, uint32 max_len);
  * 说明：CPUID 0x01 ECX Bit 31 为架构保留的 Hypervisor Present 标志位，
  *       QEMU / KVM / VMware 等虚拟化平台下恒为 1，物理真机恒为 0。
  * ========================================================================= */
-static inline boolean cpu_in_hypervisor(void) {
+static inline bool cpu_in_hypervisor(void) {
     uint32 eax = 0, ebx = 0, ecx = 0, edx = 0;
     asm_cpuid(0x01, &eax, &ebx, &ecx, &edx);
     return (ecx & (1U << 31)) ? TRUE : FALSE;

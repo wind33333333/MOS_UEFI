@@ -74,7 +74,7 @@ static uint64 detect_apic_hz() {
 #define CPUID_FEAT_ECX_X2APIC        (1U << 21) // Bit 21: 支持 x2APIC (MSR 0x800~0x83F)
 #define CPUID_FEAT_ECX_TSC_DEADLINE  (1U << 24) // Bit 24: 支持 APIC TSC-Deadline 模式 (MSR 0x6E0)
 #define CPUID_FEAT_ECX_HYPERVISOR    (1U << 31) // Bit 31: 当前运行在虚拟机 (Hypervisor) 中
-static inline boolean cpu_has_tsc_deadline(void) {
+static inline bool cpu_has_tsc_deadline(void) {
     uint32 eax, ebx, ecx, edx;
 
     // 查询基础功能叶 0x01

@@ -20,12 +20,12 @@ static inline void rb_set_parent(rb_node_t *node, rb_node_t *parent) {
 }
 
 // 判断是否为红色（颜色位为 0）
-static inline boolean rb_is_red(const rb_node_t *node) {
+static inline bool rb_is_red(const rb_node_t *node) {
     return !rb_color(node);
 }
 
 // 判断是否为黑色（颜色位为 1）
-static inline boolean rb_is_black(const rb_node_t *node) {
+static inline bool rb_is_black(const rb_node_t *node) {
     return rb_color(node);
 }
 

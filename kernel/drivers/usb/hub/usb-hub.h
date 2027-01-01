@@ -166,7 +166,7 @@ struct usb_if_t;
  */
 typedef struct usb_hub_port_t{
     uint8  port_num;       // 端口号 (1-based，从 1 开始)
-    boolean is_removable; // 🌟 新增：这个设备是热插拔的，还是主板焊死的？
+    bool is_removable; // 🌟 新增：这个设备是热插拔的，还是主板焊死的？
 
     port_state_e state;
 
@@ -183,8 +183,8 @@ typedef struct usb_hub_t {
 
     // 2. 硬件性格字典 (仅保留 Hub 专有的高级控制标志)
     uint32             power_delay_ms;  //上电等待时间
-    boolean            is_individual_pwr;  //是否独立供电控制
-    boolean            is_individual_ocp;  //是否独立过流保护
+    bool            is_individual_pwr;  //是否独立供电控制
+    bool            is_individual_ocp;  //是否独立过流保护
 
     usb_ep_t        *interrupt_ep;
 
@@ -246,6 +246,6 @@ typedef struct {
     volatile uint32 tail; // 生产者 (ISR/轮询) 写入位置
 } usb_event_queue_t;
 
-boolean usb_event_queue_pop(usb_port_event_t *out_event);
-boolean usb_event_queue_push(usb_event_type_e type, void *parent, uint8 port_num);
+bool usb_event_queue_pop(usb_port_event_t *out_event);
+bool usb_event_queue_push(usb_event_type_e type, void *parent, uint8 port_num);
 void usb_event_queue_init(void);

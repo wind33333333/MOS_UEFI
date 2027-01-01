@@ -6,9 +6,9 @@ numa_info_t numa_info = {0};
  * @brief O(1) 判断指定逻辑 NUMA 节点当前是否在线
  *
  * @param nid 逻辑 NUMA 节点 ID
- * @return boolean 在线返回 TRUE，离线或越界返回 FALSE
+ * @return bool 在线返回 TRUE，离线或越界返回 FALSE
  */
-boolean numa_node_online(uint32 nid) {
+bool numa_node_online(uint32 nid) {
     if (nid >= numa_info.nr_possible_nodes || numa_info.online_bitmap == NULL) {
         return FALSE;
     }

@@ -140,15 +140,15 @@ static void numa_init_uma_fallback(void) {
  * @param out_domain    输出：32 位物理 Proximity Domain ID
  * @param out_is_mem    输出：是否为 Type 1 内存区域条目
  * @param out_is_online 输出：该条目是否表明所属节点当前在线（Enabled）
- * @return boolean      条目有效返回 TRUE，忽略、截断或非法返回 FALSE
+ * @return bool      条目有效返回 TRUE，忽略、截断或非法返回 FALSE
  */
-static boolean srat_extract_entry(const srat_entry_header_t *entry,
+static bool srat_extract_entry(const srat_entry_header_t *entry,
                                   uint32  *out_domain,
-                                  boolean *out_is_mem,
-                                  boolean *out_is_online) {
+                                  bool *out_is_mem,
+                                  bool *out_is_online) {
     uint32  domain    = NUMA_NO_NODE;
-    boolean is_mem    = FALSE;
-    boolean is_online = FALSE;
+    bool is_mem    = FALSE;
+    bool is_online = FALSE;
 
     if (entry->type == SRAT_TYPE_LAPIC) {
         if (entry->length < sizeof(srat_apic_t)) {
@@ -222,8 +222,8 @@ static void srat_pass1_count(uint32 *out_node_count, uint32 *out_mem_count) {
 
     ACPI_FOR_EACH_SUBTABLE(ACPI_SIG_SRAT, ACPI_SUBTABLE_TYPE_ANY, srat_entry_header_t, entry) {
         uint32  domain    = 0U;
-        boolean is_mem    = FALSE;
-        boolean is_online = FALSE;
+        bool is_mem    = FALSE;
+        bool is_online = FALSE;
 
         if (!srat_extract_entry(entry, &domain, &is_mem, &is_online)) {
             continue;
@@ -234,14 +234,14 @@ static void srat_pass1_count(uint32 *out_node_count, uint32 *out_mem_count) {
         }
 
         /* 向前扫描至当前条目之前，检查该物理域号是否已计过数 */
-        boolean seen = FALSE;
+        bool seen = FALSE;
         ACPI_FOR_EACH_SUBTABLE(ACPI_SIG_SRAT, ACPI_SUBTABLE_TYPE_ANY, srat_entry_header_t, prev) {
             if (prev == entry) {
                 break;
             }
             uint32  prev_domain = 0U;
-            boolean prev_mem    = FALSE;
-            boolean prev_online = FALSE;
+            bool prev_mem    = FALSE;
+            bool prev_online = FALSE;
             if (srat_extract_entry(prev, &prev_domain, &prev_mem, &prev_online) &&
                 prev_domain == domain) {
                 seen = TRUE;
@@ -261,9 +261,9 @@ static void srat_pass1_count(uint32 *out_node_count, uint32 *out_mem_count) {
 /**
  * @brief 解析 ACPI SRAT，完成动态表分配、CPU/内存亲和性绑定与在线位图置位
  *
- * @return boolean 成功解析有效 SRAT 返回 TRUE；触发单节点 UMA 兜底返回 FALSE
+ * @return bool 成功解析有效 SRAT 返回 TRUE；触发单节点 UMA 兜底返回 FALSE
  */
-static boolean acpi_parse_srat(void) {
+static bool acpi_parse_srat(void) {
     const srat_t *srat_ptr = (const srat_t *)acpi_get_table(ACPI_SIG_SRAT, 0U);
     if (srat_ptr == NULL || srat_ptr->header.length <= sizeof(srat_t)) {
         numa_init_uma_fallback();
@@ -294,8 +294,8 @@ static boolean acpi_parse_srat(void) {
 
     ACPI_FOR_EACH_SUBTABLE(ACPI_SIG_SRAT, ACPI_SUBTABLE_TYPE_ANY, srat_entry_header_t, entry) {
         uint32  pnid      = 0U;
-        boolean is_mem    = FALSE;
-        boolean is_online = FALSE;
+        bool is_mem    = FALSE;
+        bool is_online = FALSE;
 
         if (!srat_extract_entry(entry, &pnid, &is_mem, &is_online)) {
             continue;

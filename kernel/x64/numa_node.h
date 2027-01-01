@@ -22,7 +22,7 @@ typedef struct {
     uint64  base;            /* 物理内存区间起始地址 */
     uint64  size;            /* 物理内存区间字节长度 */
     uint32  node_id;         /* 归属逻辑 NUMA 节点 ID（0 .. nr_possible_nodes - 1） */
-    boolean is_hotpluggable; /* SRAT Flags Bit 1：是否支持热插拔 */
+    bool is_hotpluggable; /* SRAT Flags Bit 1：是否支持热插拔 */
 } numa_mem_region_t;
 
 /**
@@ -75,7 +75,7 @@ static inline uint32 cpu_lid_to_numa_lid(uint32 cpu_lid) {
     return numa_info.cpuid_to_lnid_table[cpu_lid];
 }
 
-boolean numa_node_online(uint32 nid);
+bool numa_node_online(uint32 nid);
 void numa_set_node_online(uint32 nid);
 void numa_clear_node_online(uint32 nid);
 uint8 numa_node_distance(uint32 from, uint32 to);

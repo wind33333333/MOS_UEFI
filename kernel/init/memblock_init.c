@@ -132,7 +132,7 @@ uint64 memblock_alloc_node(uint64 size, uint64 align, uint32 nid) {
     if (!size) return EINVAL;
     uint64 align_base, align_size;
     uint32 index = 0;
-    boolean found = FALSE;
+    bool found = FALSE;
 
     for (index = 0; index < memblock.memory.count; index++) {
         if (nid != NUMA_NO_NODE && memblock.memory.region[index].nid != nid) continue;
@@ -237,7 +237,7 @@ int32 memblock_free(uint64 ptr, uint64 size) {
         insert_idx++;
     }
 
-    boolean merged_left = FALSE;
+    bool merged_left = FALSE;
     if (insert_idx > 0) {
         uint32 left = insert_idx - 1;
         if (memblock.memory.region[left].base + memblock.memory.region[left].size == ptr &&

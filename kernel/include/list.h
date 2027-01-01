@@ -77,7 +77,7 @@ static inline void list_del_init(list_head_t *node) {
 /**
  * 🌟 优化：复用宏，让代码更优雅
  */
-static inline boolean list_find( list_head_t *node,list_head_t *head) {
+static inline bool list_find( list_head_t *node,list_head_t *head) {
     LIST_FOR_EACH(pos, head) {
         if (pos == node) {
             return TRUE;
@@ -89,6 +89,6 @@ static inline boolean list_find( list_head_t *node,list_head_t *head) {
 /**
  * 🌟 致命 Bug 修复：循环链表判空必须是判断是否指向自己
  */
-static inline boolean list_empty(const list_head_t *head) {
+static inline bool list_empty(const list_head_t *head) {
     return head->next == head;
 }

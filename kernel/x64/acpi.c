@@ -15,9 +15,9 @@ uint32 g_xsdt_count = 0U;
  *
  * @param table  待校验表的高半区虚拟地址
  * @param length 待校验字节长度
- * @return boolean 校验通过返回 TRUE，异常返回 FALSE
+ * @return bool 校验通过返回 TRUE，异常返回 FALSE
  */
-boolean acpi_verify_checksum(const void *table, uint32 length) {
+bool acpi_verify_checksum(const void *table, uint32 length) {
     if (table == NULL || length == 0U) {
         return FALSE;
     }
@@ -219,7 +219,7 @@ const void *acpi_subtable_next(uint32 signature, uint32 type,
             return NULL;
         }
 
-        boolean matched = (meta->type_size == 0U || type == ACPI_SUBTABLE_TYPE_ANY);
+        bool matched = (meta->type_size == 0U || type == ACPI_SUBTABLE_TYPE_ANY);
         if (!matched) {
             uint32 entry_type = acpi_read_le(cursor + meta->type_offset, meta->type_size);
             matched = (entry_type == type);

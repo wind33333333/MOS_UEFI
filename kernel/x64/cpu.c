@@ -217,8 +217,8 @@ void cpu_enable_feature(void) {
     uint32 cpu_id = (uint32)asm_rdmsr(APIC_ID_MSR);
 
     asm_cpuid_count(7,1,&eax,&ebx,&ecx,&edx);
-    boolean fred = (eax & (1<<17)) ? TRUE : FALSE;
-    boolean lkgs = (eax & (1<<18)) ? TRUE : FALSE;
+    bool fred = (eax & (1<<17)) ? TRUE : FALSE;
+    bool lkgs = (eax & (1<<18)) ? TRUE : FALSE;
 
     // 1. 打印基础控制寄存器 (高半核多核排错神器)
     PR_OK("CPU%d Features Initialized Success!\n", cpu_id);

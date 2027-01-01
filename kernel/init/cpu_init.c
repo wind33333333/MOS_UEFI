@@ -12,7 +12,7 @@
 /**
  * @brief 精确判定 12 字节 CPUID 厂商字符串是否为 "AuthenticAMD"（零外部库依赖）
  */
-static inline boolean cpu_is_vendor_amd(const char vendor[13]) {
+static inline bool cpu_is_vendor_amd(const char vendor[13]) {
     static const char amd_sig[12] = {
         'A', 'u', 't', 'h', 'e', 'n', 't', 'i', 'c', 'A', 'M', 'D'
     };
@@ -127,7 +127,7 @@ static inline void get_cpu_model_info(void) {
  *      的 flags 恒为 0，放行视作可热插拔预留槽位；
  *   3. 物理真机上 flags == 0 一律视为 BIOS 屏蔽核或空插槽，严格丢弃。
  */
-static inline boolean madt_cpu_is_possible(uint32 flags, uint8 madt_rev, boolean is_guest) {
+static inline bool madt_cpu_is_possible(uint32 flags, uint8 madt_rev, bool is_guest) {
     if (MADT_LAPIC_IS_USABLE(flags)) {
         return TRUE;
     }
@@ -143,9 +143,9 @@ static inline boolean madt_cpu_is_possible(uint32 flags, uint8 madt_rev, boolean
  * 前半段按条目类型提取裸字段并拦截广播/非法占位 ID（0xFF / 0xFFFFFFFF），
  * 后半段共用一套可用性校验与内部 hw_flags 组装逻辑，消除重复代码。
  */
-static boolean madt_extract_cpu_entry(const madt_header_t *hdr,
+static bool madt_extract_cpu_entry(const madt_header_t *hdr,
                                       uint8   madt_rev,
-                                      boolean is_guest,
+                                      bool is_guest,
                                       uint32 *out_apic_id,
                                       uint32 *out_acpi_uid,
                                       uint8  *out_hw_flags) {
@@ -204,8 +204,8 @@ static boolean madt_extract_cpu_entry(const madt_header_t *hdr,
 /**
  * @brief Pass 1 无额外内存去重：检查 target_uid 在 stop_entry 之前是否已经出现过
  */
-static boolean madt_uid_seen_before(const madt_header_t *stop_entry,
-                                    uint8 madt_rev, boolean is_guest, uint32 target_uid) {
+static bool madt_uid_seen_before(const madt_header_t *stop_entry,
+                                    uint8 madt_rev, bool is_guest, uint32 target_uid) {
     ACPI_FOR_EACH_SUBTABLE(ACPI_SIG_APIC, ACPI_SUBTABLE_TYPE_ANY, madt_header_t, scan) {
         if (scan == stop_entry) {
             break;
@@ -329,7 +329,7 @@ void parse_cpu_info(void) {
     }
 
     uint8   madt_rev    = madt->acpi_header.revision;
-    boolean is_guest    = cpu_in_hypervisor();
+    bool is_guest    = cpu_in_hypervisor();
     uint32  bsp_apic_id = (uint32)asm_rdmsr(APIC_ID_MSR);
 
     /* ---------------------------------------------------------------------
@@ -369,7 +369,7 @@ void parse_cpu_info(void) {
             continue;
         }
 
-        boolean duplicate = FALSE;
+        bool duplicate = FALSE;
         for (uint32 i = 0U; i < filled; i++) {
             if (cpu_info.core[i].acpi_proc_id == acpi_uid) {
                 duplicate = TRUE;
@@ -403,7 +403,7 @@ void parse_cpu_info(void) {
     }
 
     /* 强制将当前正在执行初始化的 BSP 交换至 logical_id == 0 */
-    boolean bsp_found = FALSE;
+    bool bsp_found = FALSE;
     for (uint32 i = 0U; i < filled; i++) {
         if (cpu_info.core[i].apic_id == bsp_apic_id) {
             if (i != 0U) {

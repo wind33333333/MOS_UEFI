@@ -9,7 +9,7 @@ extern uint32 g_xsdt_count;
 /**
  * @brief 校验 RSDP 的 8 字节魔法签名 "RSD PTR "（零外部库依赖）
  */
-static boolean acpi_check_rsdp_signature(const char sig[8]) {
+static bool acpi_check_rsdp_signature(const char sig[8]) {
     static const char expected[8] = { 'R', 'S', 'D', ' ', 'P', 'T', 'R', ' ' };
     for (uint32 i = 0U; i < 8U; i++) {
         if (sig[i] != expected[i]) {
@@ -104,7 +104,7 @@ void acpi_init(void) {
             continue;
         }
 
-        boolean csum_ok = acpi_verify_checksum(table, table->length);
+        bool csum_ok = acpi_verify_checksum(table, table->length);
         if (!csum_ok) {
             PR_WARN("[ACPI] Table %s | pa=%#lx | len=%d B | rev=%d | checksum=BAD\n",
                     sig_str, table_phys, table->length, (uint32)table->revision);

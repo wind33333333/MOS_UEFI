@@ -45,7 +45,7 @@ static inline uint32 vmm_level_to_order(uint8 level) {
 /**
  * @brief 校验虚拟地址是否符合当前 4 级 (LA48) 或 5 级 (LA57) 分页的规范地址（Canonical）要求
  */
-static boolean vmm_is_canonical(uint64 vaddr, uint8 paging_level) {
+static bool vmm_is_canonical(uint64 vaddr, uint8 paging_level) {
     if (paging_level == 4) {
         int64 sign_extended = ((int64)(vaddr << 16)) >> 16;
         return (uint64)sign_extended == vaddr;
@@ -77,8 +77,8 @@ typedef struct {
     } ranges[TLB_SMART_FLUSH_THRESHOLD];
     uint64  count;
     uint64  total_invlpg_cost;
-    boolean flush_all;
-    boolean is_global;
+    bool flush_all;
+    bool is_global;
 } vm_tlb_batch_t;
 
 typedef struct {
@@ -104,7 +104,7 @@ static inline void free_batch_init(vm_free_batch_t *fb) {
  * @brief 将一段已修改/解除的虚拟区间登记到 TLB 刷新批次（自动合并同粒度相邻区间）
  */
 static void tlb_batch_add(vm_tlb_batch_t *batch, uint64 vaddr, uint64 size,
-                          uint64 page_size, boolean is_global) {
+                          uint64 page_size, bool is_global) {
     batch->is_global |= is_global;
     if (batch->flush_all) return;
 
@@ -288,7 +288,7 @@ static vm_status_e vmm_walk(vm_space_t *space, uint64 vaddr, uint64 flags, vm_wa
     if (!vmm_is_canonical(vaddr, space->paging_level)) return VM_ERR_CANONICAL;
 
     uint8   target_level   = (uint8)((flags >> VMM_WALK_LVL_SHIFT) & 0xFULL);
-    boolean create_missing = (flags & VMM_WALK_CREATE) != 0ULL;
+    bool create_missing = (flags & VMM_WALK_CREATE) != 0ULL;
     uint64  us_flag        = flags & HW_PAGE_US;
     uint64  cur_table_pa   = space->cr3_root;
 
@@ -366,7 +366,7 @@ vm_status_e vm_split_huge_page(vm_space_t *space, uint64 vaddr, vm_page_lvl_e fr
 
     uint64 *sub_table_va = (uint64 *)pa_to_va(sub_table_pa);
     uint64  base_pa      = (*entry & PAGE_FRAME_MASK) & ~(huge_size - 1);
-    boolean is_global    = (*entry & HW_PAGE_G) ? TRUE : FALSE;
+    bool is_global    = (*entry & HW_PAGE_G) ? TRUE : FALSE;
 
     /* 继承原大页权限与缓存属性（1G->2M 保留 PS；2M->4K 清除 PS 并将 PAT 从 bit12 迁回 bit7） */
     uint64 child_flags = *entry & (HW_PAGE_P | HW_PAGE_G | HW_PAGE_NX | HW_PAGE_RW |
@@ -432,7 +432,7 @@ vm_status_e vm_map_range(vm_space_t *space, uint64 vaddr, uint64 paddr, uint64 s
     uint64      mapped_bytes      = 0ULL;
     vm_status_e status;
     uint8       max_allowed_level = (uint8)GET_MAX_LEVEL(flags);
-    boolean     caller_has_4k_pat = (flags & HW_PAGE_4K_PAT) != 0ULL;
+    bool     caller_has_4k_pat = (flags & HW_PAGE_4K_PAT) != 0ULL;
 
     while (mapped_bytes < size) {
         uint64 remaining    = size - mapped_bytes;
@@ -494,7 +494,7 @@ vm_status_e vm_map_range(vm_space_t *space, uint64 vaddr, uint64 paddr, uint64 s
 
             uint64  old_entry  = *entry;
             uint64  old_pa     = old_entry & PAGE_FRAME_MASK;
-            boolean old_global = (old_entry & HW_PAGE_G) != 0ULL;
+            bool old_global = (old_entry & HW_PAGE_G) != 0ULL;
 
             /* 写入新映射后再登记 TLB 失效与旧物理页延迟释放 */
             uint64 pte_flags = new_flags & PTE_WRITE_MASK;
@@ -548,9 +548,9 @@ rollback:
  *   2. 递归返回 TRUE 表示下级子页表已全空：由父级先执行 table_va[idx] = 0 彻底断开链接，
  *      再把子页表物理地址 next_pa 压入 free_batch，确保先刷 TLB 后回收页表页。
  *
- * @return boolean 若当前非顶层页表全部 512 项均已为空返回 TRUE，交由父级断链并延迟回收
+ * @return bool 若当前非顶层页表全部 512 项均已为空返回 TRUE，交由父级断链并延迟回收
  */
-static boolean vmm_unmap_tree_range(vm_op_ctx_t *ctx, uint64 table_pa, uint8 lvl,
+static bool vmm_unmap_tree_range(vm_op_ctx_t *ctx, uint64 table_pa, uint8 lvl,
                                     uint64 start, uint64 end) {
     vm_space_t      *space      = ctx->space;
     uint32           flags      = (uint32)ctx->flags;
@@ -569,7 +569,7 @@ static boolean vmm_unmap_tree_range(vm_op_ctx_t *ctx, uint64 table_pa, uint8 lvl
         uint64 entry         = table_va[idx];
 
         if (entry & HW_PAGE_P) {
-            boolean is_global = (entry & HW_PAGE_G) ? TRUE : FALSE;
+            bool is_global = (entry & HW_PAGE_G) ? TRUE : FALSE;
             uint64  old_pa    = entry & PAGE_FRAME_MASK;
 
             /* 情况 A：4K 叶子页，或完整覆盖的一整张 2M / 1G 大页 */
@@ -764,7 +764,7 @@ vm_status_e vm_query(const vm_space_t *space, uint64 vaddr, uint64 *out_paddr,
     return VM_ERR_NOT_MAPPED;
 }
 
-vm_status_e vm_space_init(vm_space_t *space, uint8 level, boolean clone_kernel) {
+vm_status_e vm_space_init(vm_space_t *space, uint8 level, bool clone_kernel) {
     if (!space || ((level != 4) && (level != 5))) return VM_ERR_INVALID_ARGS;
 
     space->lock = NULL;

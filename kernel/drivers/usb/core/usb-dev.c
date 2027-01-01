@@ -202,7 +202,7 @@ static inline int32 usb_cfg_alt_streams(usb_if_alt_t *alt, uint8 want_streams_ex
     // =========================================================================
     // 阶段 1：【探底博弈】寻找端点硬件的最短板 (使用哨兵机制)
     // =========================================================================
-    uint8 ep_min_exp = 0xFF; // 🌟 优化 2：用 0xFF 作为哨兵，干掉 booleanean 标志位
+    uint8 ep_min_exp = 0xFF; // 🌟 优化 2：用 0xFF 作为哨兵，干掉 boolean 标志位
 
     for (uint8 i = 0; i < num_ep; i++) {
         uint8 ep_max = alt->eps[i].max_streams_exp;

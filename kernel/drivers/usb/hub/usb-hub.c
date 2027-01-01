@@ -553,11 +553,11 @@ void usb_hub_process_port_event(usb_dev_t *udev, uint8 port_num) {
     if ((portsc & USB_HUB_PORT_STAT_C_RESET) || (portsc & USB3_HUB_PORT_STAT_C_BH_RESET)) {
         if (port->state == PORT_STATE_WAITING_HOT_RESET ||
             port->state == PORT_STATE_WAITING_WARM_RESET) {
-            boolean is_30 = (udev->port_speed > USB_SPEED_HIGH);
-            boolean is_u0 = ((portsc & USB3_HUB_PORT_STAT_LINK_MASK) == USB3_HUB_PORT_LINK_U0);
+            bool is_30 = (udev->port_speed > USB_SPEED_HIGH);
+            bool is_u0 = ((portsc & USB3_HUB_PORT_STAT_LINK_MASK) == USB3_HUB_PORT_LINK_U0);
 
             // 🛡️ 修复 USB 3.0 的 Enable 陷阱：USB 3.0 的端口 Enable 位永远是 0，必须靠 U0 判定！
-            boolean is_enabled = is_30 ? is_u0 : ((portsc & USB_HUB_PORT_STAT_ENABLE) != 0);
+            bool is_enabled = is_30 ? is_u0 : ((portsc & USB_HUB_PORT_STAT_ENABLE) != 0);
             if (is_enabled) {
                 port->state = PORT_STATE_ENABLED;
                 // 💥 真正的异步枚举动作在这里发生：
@@ -770,9 +770,9 @@ void usb_event_queue_init(void) {
 /**
  * @brief [生产者] 投递端口事件
  * @note 运行在硬件中断 (ISR) 上下文中，要求极速，不可阻塞！
- * @return booleanean TRUE-成功，FALSE-队列溢出满
+ * @return boolean TRUE-成功，FALSE-队列溢出满
  */
-boolean usb_event_queue_push(usb_event_type_e type, void *parent, uint8 port_num) {
+bool usb_event_queue_push(usb_event_type_e type, void *parent, uint8 port_num) {
     // 预测下一个写入位置
     uint32 next_tail = (g_usb_event_queue.tail + 1) % USB_EVENT_QUEUE_SIZE;
 
@@ -800,9 +800,9 @@ boolean usb_event_queue_push(usb_event_type_e type, void *parent, uint8 port_num
  * @brief [消费者] 弹出端口事件
  * @note 运行在主循环底半部，安全、无惧阻塞。
  * @param out_event 弹出的事件拷贝存放处
- * @return booleanean TRUE-成功拿到任务，FALSE-队列为空
+ * @return boolean TRUE-成功拿到任务，FALSE-队列为空
  */
-boolean usb_event_queue_pop(usb_port_event_t *out_event) {
+bool usb_event_queue_pop(usb_port_event_t *out_event) {
     // 检查队列是否为空
     if (g_usb_event_queue.head == g_usb_event_queue.tail) {
         return FALSE;

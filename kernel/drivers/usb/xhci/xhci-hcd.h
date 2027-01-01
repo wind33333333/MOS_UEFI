@@ -10,7 +10,7 @@ typedef struct xhci_cmd_io_tracker_t{
     void     *async_waker;     // 指向协程/进程/异步 Task 的 Waker 句柄
     uint32   out_slot_id;     // [输出直放指针] 用于接收 Enable Slot 成功返回的 Slot ID
     int32    out_hw_status;   // [输出状态码] 用于回填硬件 Completion Code
-    boolean  is_completed;     // 任务完成原子标示
+    bool  is_completed;     // 任务完成原子标示
 }xhci_cmd_io_tracker_t;
 
 #define XHCI_CONTROL_TRANSFER_RING_LEN  256                   // 控制传输环深度 (必须是 2 的幂次)
@@ -24,7 +24,7 @@ typedef struct xhci_transfer_io_tracker_t {
     uint64  task_id;           // 上层用户态/eBPF驱动下发的任务唯一标号 (user_data)
     uint32  actual_bytes;      // [输出] DMA 实际收发成功的真实字节数
     int32   hw_status;         // [输出] xHCI 硬件状态码 (1 = SUCCESS)
-    boolean   is_completed;      // 任务完成原子标示
+    bool   is_completed;      // 任务完成原子标示
     void (*cb)(void *context);
 } xhci_transfer_io_tracker_t;
 

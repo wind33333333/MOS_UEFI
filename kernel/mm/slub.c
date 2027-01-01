@@ -112,9 +112,9 @@ static inline void free_list_init(void *start_ptr, uint16 obj_size, uint16 obj_c
  * @param cache_name  缓存池名称
  * @param cache       已按 slub_cache_struct_size(nr_nodes) 分配好的控制块指针
  * @param object_size 原始对象字节数（须在 1 .. 2048 B 之间）
- * @return boolean    初始化成功返回 TRUE，参数越界或 alloc_percpu OOM 返回 FALSE
+ * @return bool    初始化成功返回 TRUE，参数越界或 alloc_percpu OOM 返回 FALSE
  */
-boolean kmem_cache_init(const char *cache_name, kmem_cache_t *cache, uint16 object_size) {
+bool kmem_cache_init(const char *cache_name, kmem_cache_t *cache, uint16 object_size) {
     if (cache == NULL || object_size == 0U || object_size > SLUB_MAX_OBJECT_SIZE) {
         return FALSE;
     }
@@ -495,7 +495,7 @@ int32 kmem_cache_free(kmem_cache_t *cache, void *object) {
         nid = 0U;
     }
     kmem_cache_node_t *n = &cache->node[nid];
-    boolean free_to_buddy = FALSE;
+    bool free_to_buddy = FALSE;
 
     spin_lock(&n->list_lock);
 

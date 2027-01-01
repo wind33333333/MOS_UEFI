@@ -310,7 +310,7 @@ void buddy_system_init(void) {
         uint64 start_pa = PAGE_4K_ALIGN_DOWN(r->base);
         uint64 end_pa   = PAGE_4K_ALIGN(r->base + r->size);
         uint32 nid      = (r->nid == NUMA_NO_NODE || r->nid >= buddy_system.nr_nodes) ? 0U : r->nid;
-        boolean reclaimable = (r->type == EFI_CONVENTIONAL_MEMORY && start_pa >= 0x100000ULL);
+        bool reclaimable = (r->type == EFI_CONVENTIONAL_MEMORY && start_pa >= 0x100000ULL);
 
         for (uint64 pa = start_pa; pa < end_pa; pa += PAGE_4K_SIZE) {
             page_t *p = pa_to_page(pa);

@@ -42,9 +42,9 @@ list_head_t vmap_area_list;                 /* 全局哨兵链表头：所有空
  *
  * @param vmap_area 目标 VMA 节点
  * @param exit      为 TRUE 且最大值未变化时短路退出，提前终止向上冒泡
- * @return boolean  返回 TRUE 表示触发短路退出，无需继续向上传播
+ * @return bool  返回 TRUE 表示触发短路退出，无需继续向上传播
  */
-static boolean compute_max(vmap_area_t *vmap_area, boolean exit) {
+static bool compute_max(vmap_area_t *vmap_area, bool exit) {
     vmap_area_t *child;
     rb_node_t   *node = &vmap_area->rb_node;
     uint64       max  = vmap_area->va_end - vmap_area->va_start;

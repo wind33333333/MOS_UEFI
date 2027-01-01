@@ -4,7 +4,7 @@
 
 /* 内部初始化原语与内置 9 档 kmalloc 指针表声明（定义于 slub.c） */
 extern uint64        slub_cache_struct_size(uint32 nr_nodes);
-extern boolean       kmem_cache_init(const char *cache_name, kmem_cache_t *cache, uint16 object_size);
+extern bool       kmem_cache_init(const char *cache_name, kmem_cache_t *cache, uint16 object_size);
 extern kmem_cache_t *kmalloc_cache[KMALLOC_CACHE_SIZE];
 extern const char   *kmalloc_name[KMALLOC_CACHE_SIZE];
 

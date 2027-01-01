@@ -36,9 +36,9 @@
  *   3. 若存在静态尾部零头，激活尾目录并永久锁定前置静态位，使尾目录剩余空间直接无缝并入动态分配池；
  *   4. 将编译期静态模板段初值拷贝至所有可能上线 CPU 的窗口头部，并配置 BSP（CPU 0）的 %gs 基址。
  *
- * @return boolean 初始化成功返回 TRUE，拓扑异常、静态区过大或物理内存不足返回 FALSE
+ * @return bool 初始化成功返回 TRUE，拓扑异常、静态区过大或物理内存不足返回 FALSE
  */
-boolean percpu_static_init(void) {
+bool percpu_static_init(void) {
     uint32 nr_cpus      = cpu_info.nr_possible_cpus;
     uint32 d;
 

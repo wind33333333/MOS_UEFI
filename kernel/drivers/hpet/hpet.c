@@ -288,7 +288,7 @@ void hpet_ce_set_next_event(clockevent_t *ce, uint64 target_ns) {
         }
 
         /* 第三道防线：写入比较器后立即回读主计数器，防 NMI/SMI 打断导致错过目标值而死等回绕 */
-        boolean use_64bit = (dev->supports_64bit == TRUE && timer->supports_64bit == TRUE)
+        bool use_64bit = (dev->supports_64bit == TRUE && timer->supports_64bit == TRUE)
                           ? TRUE : FALSE;
 
         if (use_64bit == TRUE) {

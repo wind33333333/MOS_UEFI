@@ -185,7 +185,7 @@ int32 alloc_irq_vector(uint32 target_cpu_id, uint32 count, uint32 align, irq_all
 
     for (int32 v = start; (step > 0) ? (v <= limit) : (v >= limit); v += step) {
 
-        boolean available = TRUE;
+        bool available = TRUE;
 
         // 检查这连续的 count 个位置是否全为 FREE
         for (uint32 i = 0; i < count; i++) {

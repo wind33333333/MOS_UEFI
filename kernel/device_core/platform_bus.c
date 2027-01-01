@@ -45,9 +45,9 @@ static void platform_device_default_release(device_t *dev) {
  *
  * @param dev 挂在 platform_bus 上的设备节点（仅做一次 CONTAINER_OF 还原为第 2 层 platform_device_t）
  * @param drv 注册在 platform_bus 上的驱动对象
- * @return boolean 匹配命中返回 TRUE，否则返回 FALSE
+ * @return bool 匹配命中返回 TRUE，否则返回 FALSE
  */
-static boolean platform_bus_match(device_t *dev, driver_t *drv) {
+static bool platform_bus_match(device_t *dev, driver_t *drv) {
     if (dev == NULL || drv == NULL) {
         return FALSE;
     }

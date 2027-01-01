@@ -95,7 +95,7 @@ static inline void cpumask_clear_cpu(uint64 *mask, uint32 cpu) {
     }
 }
 
-static inline boolean cpumask_test_cpu(const uint64 *mask, uint32 cpu) {
+static inline bool cpumask_test_cpu(const uint64 *mask, uint32 cpu) {
     if (mask == NULL || cpu >= cpu_info.nr_possible_cpus) {
         return FALSE;
     }

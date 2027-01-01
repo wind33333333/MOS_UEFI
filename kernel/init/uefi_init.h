@@ -117,7 +117,7 @@ typedef struct {
    值为 FALSE 表示：设置新时间时，低于分辨率级别的时间状态不会被清零。
    普通的 PC-AT CMOS RTC 设备通常会将此值设为 FALSE。
    */
-  boolean    SetsToZero;
+  bool    SetsToZero;
 } EFI_TIME_CAPABILITIES;
 
 
@@ -247,8 +247,8 @@ EFI_STATUS
 typedef
 EFI_STATUS
 (EFIAPI *EFI_GET_WAKEUP_TIME)(
-  OUT boolean                     *Enabled,
-  OUT boolean                     *Pending,
+  OUT bool                     *Enabled,
+  OUT bool                     *Pending,
   OUT EFI_TIME                    *Time
   );
 
@@ -271,7 +271,7 @@ EFI_STATUS
 typedef
 EFI_STATUS
 (EFIAPI *EFI_SET_WAKEUP_TIME)(
-  IN  boolean                      Enable,
+  IN  bool                      Enable,
   IN  EFI_TIME                     *Time   OPTIONAL
   );
 

@@ -32,7 +32,7 @@ typedef struct clocksource_t {
     uint32      cycles_to_ns_shift;
     uint64      ns_to_cycles_mult;
     uint32      ns_to_cycles_shift;
-    boolean     is_tsc;
+    bool     is_tsc;
 
     uint64    (*read)(struct clocksource_t *cs);
     void       *priv;
@@ -66,7 +66,7 @@ extern timekeeper_t   g_timekeeper;
 // 供各硬件驱动主动调用的注册 API
 uint64 get_uptime_ns(void);
 void    clocksource_register(clocksource_t *cs);
-boolean clocksource_switch_by_name(const char *name);
+bool clocksource_switch_by_name(const char *name);
 static inline uint64 clocksource_get_active_freq(void) {
     return (g_timekeeper.active_cs != NULL) ? g_timekeeper.active_cs->freq_hz : 0;
 }
@@ -74,12 +74,12 @@ static inline uint64 clocksource_get_active_freq(void) {
 void reprogram_clockevent(uint64 target_ns);
 void    clockevent_init(void);
 void    clockevent_register(clockevent_t *ce);
-boolean clockevent_switch_by_name(const char *name);
+bool clockevent_switch_by_name(const char *name);
 
 
 // 🌟 核心子系统提供的通用抗 NMI/SMI 测频服务：
 // 后启动的驱动 (如 TSC、APIC) 只需传入自己的计数器读取函数，子系统自动用当前 active_cs 为其测出频率！
-uint64  timekeeping_measure_freq_hz(uint64 (*target_read)(void), boolean is_down_counter, uint32 wait_ms);
-boolean time_ns_to_cycles(uint64 target_ns, clocksource_id_e required_cs_id, uint64 *out_target_cycles);
+uint64  timekeeping_measure_freq_hz(uint64 (*target_read)(void), bool is_down_counter, uint32 wait_ms);
+bool time_ns_to_cycles(uint64 target_ns, clocksource_id_e required_cs_id, uint64 *out_target_cycles);
 void timer_irq_init(void);//时间系统初始化
 

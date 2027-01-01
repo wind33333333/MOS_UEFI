@@ -26,7 +26,7 @@ void ksleep_us(uint64 delay_us) {
     // 2. 挂入红黑树并实时维护 rb_leftmost
     rb_node_t **link = &sleep_queue->sleep_tree.rb_node;
     rb_node_t *parent = NULL;
-    boolean leftmost = TRUE; // 🌟 追踪是否一路向左
+    bool leftmost = TRUE; // 🌟 追踪是否一路向左
 
     while (*link) {
         parent = *link;

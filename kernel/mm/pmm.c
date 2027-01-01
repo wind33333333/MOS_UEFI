@@ -7,9 +7,9 @@
  * 全局阶段标志：启动初期为 FALSE（走 memblock），buddy_system_init 末尾置 TRUE（走 Buddy）。
  * 整个运行期恒为 TRUE，配合 __builtin_expect 静态分支预测，热路径零间接跳转与 Retpoline 开销。
  */
-static boolean g_pmm_buddy_ready = FALSE;
+static bool g_pmm_buddy_ready = FALSE;
 
-boolean pmm_is_buddy_ready(void) {
+bool pmm_is_buddy_ready(void) {
     return g_pmm_buddy_ready;
 }
 

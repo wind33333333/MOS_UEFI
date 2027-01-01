@@ -173,9 +173,9 @@ typedef struct bus_t {
      * @brief 总线专属匹配回调（必填）
      * @param dev 待匹配的设备节点
      * @param drv 候选驱动对象
-     * @return boolean 匹配命中返回 TRUE，否则返回 FALSE
+     * @return bool 匹配命中返回 TRUE，否则返回 FALSE
      */
-    boolean (*match)(struct device_t *dev, struct driver_t *drv);
+    bool (*match)(struct device_t *dev, struct driver_t *drv);
 
     /**
      * @brief 可选：总线级 probe 包装钩子
@@ -291,8 +291,8 @@ typedef struct device_t {
  * ========================================================================= */
 typedef struct {
     uint32      lock;                /* 全局树结构锁：保护本结构体下全部链表与状态 */
-    boolean     defer_running;       /* 延迟探测队列防重入标志 */
-    boolean     defer_progressed;    /* 本轮延迟探测是否有新绑定进展 */
+    bool     defer_running;       /* 延迟探测队列防重入标志 */
+    bool     defer_progressed;    /* 本轮延迟探测是否有新绑定进展 */
 
     uint32      dag_link_count;      /* 当前活跃的跨总线 DAG 依赖边总数 */
     uint32      next_device_id;      /* 全局唯一设备 ID 分配器（0 保留给 root） */

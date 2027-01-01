@@ -134,12 +134,12 @@ struct hpet_device_t;
 typedef struct hpet_timer_t {
     struct hpet_device_t *dev;            /* 反向指向所属 HPET 控制器私有上下文，解除单设备硬编码 */
     uint8                 id;             /* 通道编号（0 .. num_timers - 1） */
-    boolean               is_present;     /* 硬件是否真实存在该通道 */
+    bool               is_present;     /* 硬件是否真实存在该通道 */
 
     /* 启动期只读硬件能力缓存 */
-    boolean               supports_64bit;     /* 比较器是否原生支持 64 位 */
-    boolean               supports_periodic;  /* 是否支持硬件周期模式 */
-    boolean               supports_fsb;       /* 是否支持 FSB/MSI 直连 Local APIC 投递 */
+    bool               supports_64bit;     /* 比较器是否原生支持 64 位 */
+    bool               supports_periodic;  /* 是否支持硬件周期模式 */
+    bool               supports_fsb;       /* 是否支持 FSB/MSI 直连 Local APIC 投递 */
     uint32                allowed_irq_bitmap; /* 允许路由的 IOAPIC GSI 位图（Bit 0..31） */
 
     /* 通道级细粒度同步与影子缓存（全部热路径使用 spin_lock_irqsave 防 ISR 重入死锁） */
@@ -152,8 +152,8 @@ typedef struct hpet_timer_t {
     uint32                bc_cpu_count;   /* 当前订阅 CPU 总数（O(1) 判空） */
 
     /* 通道运行状态与中断配置 */
-    boolean               is_enabled;         /* 当前通道硬件中断使能状态 */
-    boolean               is_level_triggered; /* 是否为电平触发（TRUE 时 ISR 须 W1C 清状态位） */
+    bool               is_enabled;         /* 当前通道硬件中断使能状态 */
+    bool               is_level_triggered; /* 是否为电平触发（TRUE 时 ISR 须 W1C 清状态位） */
     uint8                 assigned_irq;       /* 当前分配的 GSI / IRQ 号（待中断子系统完善后接入） */
 
     /* 上层业务扩展与中断回调钩子 */
@@ -180,8 +180,8 @@ typedef struct hpet_device_t {
     uint16             minimum_tick;   /* ACPI HPET 表声明的最小安全 Tick 间隔 */
     uint8              hpet_number;    /* ACPI HPET 表声明的实例序号（0, 1, ...） */
     uint8              revision_id;    /* 硬件修订版本号 */
-    boolean            supports_64bit; /* 主计数器是否原生 64 位 */
-    boolean            legacy_routing; /* 是否支持 Legacy Replacement 路由 */
+    bool            supports_64bit; /* 主计数器是否原生 64 位 */
+    bool            legacy_routing; /* 是否支持 Legacy Replacement 路由 */
 
     uint32             lock;           /* 设备级锁：仅保护 general_config 与全局重置，不与单通道热路径竞争 */
     uint8              num_timers;     /* 有效物理通道总数（1..32），决定尾部柔性数组长度 */

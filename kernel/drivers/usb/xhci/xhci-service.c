@@ -349,7 +349,7 @@ int32 xhci_isr(cpu_registers_t *regs,void *dev_id) {
         xhcd->rt_reg->intr_regs[evtnt_idx].iman = iman;
     }
 
-    boolean processed_any = FALSE;
+    bool processed_any = FALSE;
     xhci_trb_t current_trb; // 在栈上分配 16 字节，极其高效且安全
 
     // =================================================================
@@ -459,7 +459,7 @@ void xhci_process_port_event(xhci_hcd_t *xhcd, uint8 port_num) {
 
         if (portsc & XHCI_PORTSC_CCS) { // 物理层有设备，准备发起复位
             uint8 spc_idx = xhcd->port_to_spc[port_num];
-            boolean is_usb3 = (xhcd->spc[spc_idx].major_bcd >= 0x03);
+            bool is_usb3 = (xhcd->spc[spc_idx].major_bcd >= 0x03);
 
             if (is_usb3 && (portsc & XHCI_PORTSC_PLS_MASK) == XHCI_PORTSC_PLS_INACTIVE) {
                 color_printk(YELLOW, BLACK, "[xHCI Port %d] USB 3.0 Deadlock. Issuing Warm Reset.\n", port_num);

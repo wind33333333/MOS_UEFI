@@ -143,9 +143,9 @@ static uint32 bitmap_find_prev_one(const uint64 *map, uint32 limit_bit) {
  *
  * @param alloc_map 目录占用位图基址
  * @param pg        目录内页号（0 .. 63）
- * @return boolean  全空返回 TRUE，否则返回 FALSE
+ * @return bool  全空返回 TRUE，否则返回 FALSE
  */
-static inline boolean pcpu_page_is_empty(const uint64 *alloc_map, uint32 pg) {
+static inline bool pcpu_page_is_empty(const uint64 *alloc_map, uint32 pg) {
     uint32 base = pg << 3; /* pg * 8：该页在 alloc_map 中的起始 uint64 下标 */
     uint64 acc  = alloc_map[base + 0U] | alloc_map[base + 1U] |
                   alloc_map[base + 2U] | alloc_map[base + 3U] |
@@ -174,9 +174,9 @@ static uint32 pcpu_reclaim_empty_pages_locked(uint32 target_empty,
  *   - 引导期单核调用（percpu_static_init），或运行期已持有 g_pcpu.lock。
  *
  * @param dir_idx 目标一级目录号（0 .. PCPU_DIR_COUNT - 1）
- * @return boolean 激活成功返回 TRUE，物理内存彻底耗尽返回 FALSE
+ * @return bool 激活成功返回 TRUE，物理内存彻底耗尽返回 FALSE
  */
-boolean pcpu_activate_dir(uint32 dir_idx) {
+bool pcpu_activate_dir(uint32 dir_idx) {
     pcpu_dir_entry_t *dir = &g_pcpu.dirs[dir_idx];
 
     /* 1. 申请并清零连续 8 KB (order-1)：前 4 KB 存 alloc_map，后 4 KB 存 bound_map */
@@ -396,13 +396,13 @@ static uint32 pcpu_reclaim_empty_pages_locked(uint32 target_empty,
  * @param dir_idx  目标目录号
  * @param pg_start 起始页号（目录内 0 .. 63，包含）
  * @param pg_end   结束页号（目录内 0 .. 63，包含，须满足 pg_end >= pg_start）
- * @return boolean 区间内全部页均挂载成功返回 TRUE，彻底 OOM 返回 FALSE
+ * @return bool 区间内全部页均挂载成功返回 TRUE，彻底 OOM 返回 FALSE
  */
-boolean pcpu_populate_range(uint32 dir_idx, uint32 pg_start, uint32 pg_end) {
+bool pcpu_populate_range(uint32 dir_idx, uint32 pg_start, uint32 pg_end) {
     pcpu_dir_entry_t *dir = &g_pcpu.dirs[dir_idx];
     uint32  cnt           = (pg_end - pg_start) + 1U;
     uint64  range_mask    = (cnt >= 64U) ? (~0ULL) : (((1ULL << cnt) - 1ULL) << pg_start);
-    boolean retried       = FALSE;
+    bool retried       = FALSE;
 
     for (;;) {
         /* 仅筛选尚未挂载的缺失页；命中已挂载页（包括滞回空页）直接返回 TRUE */
@@ -413,7 +413,7 @@ boolean pcpu_populate_range(uint32 dir_idx, uint32 pg_start, uint32 pg_end) {
 
         uint64  dir_base_off   = ((uint64)dir_idx) << PCPU_BMAP_SPAN_SHIFT;
         uint64  newly_pop_mask = 0ULL;
-        boolean failed         = FALSE;
+        bool failed         = FALSE;
 
         /* 逐个遍历缺失页（missing_mask &= missing_mask - 1 清除最低置 1 位） */
         while (missing_mask != 0ULL) {
@@ -479,9 +479,9 @@ boolean pcpu_populate_range(uint32 dir_idx, uint32 pg_start, uint32 pg_end) {
  * @param need_bits  所需连续 8 B 槽位数
  * @param align_bits 所需对齐粒度（按 8 B 槽位计，必为 2 的幂）
  * @param out_pos    [输出] 成功时写入分配起始位下标
- * @return boolean   找到合适空间返回 TRUE，空间不足返回 FALSE
+ * @return bool   找到合适空间返回 TRUE，空间不足返回 FALSE
  */
-static boolean pcpu_find_in_dir(pcpu_dir_entry_t *dir, uint32 need_bits, uint32 align_bits, uint32 *out_pos) {
+static bool pcpu_find_in_dir(pcpu_dir_entry_t *dir, uint32 need_bits, uint32 align_bits, uint32 *out_pos) {
     /* 1. 零访存快速剪枝：剩余总空闲量或最大连续空闲上界不足，直接淘汰该目录 */
     if ((uint32)dir->free_bits < need_bits || (uint32)dir->contig_hint < need_bits) {
         return FALSE;
@@ -536,9 +536,9 @@ static boolean pcpu_find_in_dir(pcpu_dir_entry_t *dir, uint32 need_bits, uint32 
  * @param dir_idx   目标目录号
  * @param alloc_pos 已选定的起始位下标
  * @param need_bits 分配占用的连续 8 B 槽位数
- * @return boolean  提交成功返回 TRUE，物理页挂载 OOM 返回 FALSE
+ * @return bool  提交成功返回 TRUE，物理页挂载 OOM 返回 FALSE
  */
-static boolean pcpu_commit_in_dir(uint32 dir_idx, uint32 alloc_pos, uint32 need_bits) {
+static bool pcpu_commit_in_dir(uint32 dir_idx, uint32 alloc_pos, uint32 need_bits) {
     pcpu_dir_entry_t *dir       = &g_pcpu.dirs[dir_idx];
     uint64           *alloc_map = PCPU_ALLOC_MAP(dir);
     uint64           *bound_map = PCPU_BOUND_MAP(dir);

@@ -58,7 +58,7 @@ uint64 get_uptime_ns(void) {
 // =========================================================================
 // 通用定点数参数计算器 (仅在开机时调用，自动寻找精度最高的 mult 和 shift)
 // =========================================================================
-static void calc_mult_shift(uint64 from_hz,uint64 to_hz,uint64 *out_mult,uint32 *out_shift,boolean round_up) {
+static void calc_mult_shift(uint64 from_hz,uint64 to_hz,uint64 *out_mult,uint32 *out_shift,bool round_up) {
     uint32 shift = 62;
     uint64 mult = 0;
 
@@ -85,7 +85,7 @@ static void calc_mult_shift(uint64 from_hz,uint64 to_hz,uint64 *out_mult,uint32 
 
 
 //切换时钟源
-static boolean clocksource_switch(clocksource_t *new_cs) {
+static bool clocksource_switch(clocksource_t *new_cs) {
     if (new_cs == NULL || new_cs == g_timekeeper.active_cs) {
         return FALSE;
     }
@@ -156,7 +156,7 @@ void reprogram_clockevent(uint64 target_ns) {
 // =========================================================================
 // 运行时动态切换当前 CPU 核心的硬件定时器 (不断档交接闹钟！)
 // =========================================================================
-boolean clockevent_switch(clockevent_t *new_ce) {
+bool clockevent_switch(clockevent_t *new_ce) {
     clockevent_t *active_ce = this_cpu_ptr(percpu_active_ce);
     if (new_ce == NULL || new_ce == active_ce) {
         return FALSE;
@@ -215,7 +215,7 @@ void clockevent_init(void) {
 // =========================================================================
 //泛化的绝对时间逆推引擎
 // =========================================================================
-boolean time_ns_to_cycles(uint64 target_ns, clocksource_id_e required_cs_id, uint64 *out_target_cycles) {
+bool time_ns_to_cycles(uint64 target_ns, clocksource_id_e required_cs_id, uint64 *out_target_cycles) {
     uint32 seq;
     uint64 base_ns, last_cycles;
     clocksource_t *cs;
@@ -254,7 +254,7 @@ boolean time_ns_to_cycles(uint64 target_ns, clocksource_id_e required_cs_id, uin
 // 🌟 子系统通用标尺服务：利用当前已激活的 active_cs，为任何未知频率的硬件测算频率
 //    自带微秒级基线预热 + 单次等待 + NMI/SMI 包夹验毒 + 实测分母结算
 // =========================================================================
-uint64 timekeeping_measure_freq_hz(uint64 (*target_read)(void), boolean is_down_counter, uint32 wait_ms) {
+uint64 timekeeping_measure_freq_hz(uint64 (*target_read)(void), bool is_down_counter, uint32 wait_ms) {
     clocksource_t *ref_cs = g_timekeeper.active_cs;
     if (ref_cs == NULL || ref_cs->freq_hz == 0) {
         return 0; // 尚未有任何基准时钟源注册

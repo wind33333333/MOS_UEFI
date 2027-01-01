@@ -133,9 +133,9 @@ typedef struct pcpu_mgr_t {
  * @brief 检测位图中第 bit 位是否为 1
  * @param map 位图基址
  * @param bit 目标位下标
- * @return boolean 为 1 返回 TRUE，为 0 返回 FALSE
+ * @return bool 为 1 返回 TRUE，为 0 返回 FALSE
  */
-static inline boolean bitmap_test_bit(const uint64 *map, uint32 bit) {
+static inline bool bitmap_test_bit(const uint64 *map, uint32 bit) {
     return ((map[bit >> 6] & (1ULL << (bit & 63U))) != 0ULL) ? TRUE : FALSE;
 }
 
@@ -401,17 +401,17 @@ static inline uint64 pcpu_this_base(void) {
  * ========================================================================= */
 
 /** 为指定目录分配并初始化 order-1 (8 KB) 双位图页，更新 max_active_dir */
-boolean pcpu_activate_dir(uint32 dir_idx);
+bool pcpu_activate_dir(uint32 dir_idx);
 
 /** 按需为指定目录的 [pg_start, pg_end] 闭区间页执行全核 NUMA 物理页分配与映射 */
-boolean pcpu_populate_range(uint32 dir_idx, uint32 pg_start, uint32 pg_end);
+bool pcpu_populate_range(uint32 dir_idx, uint32 pg_start, uint32 pg_end);
 
 /* =========================================================================
  * 7. 对外生命周期、动态分配与内存收缩接口
  * ========================================================================= */
 
 /** 引导期静态 Per-CPU 区初始化：挂载静态页、锁定尾目录静态位、拷贝初值并配置 BSP %gs */
-boolean percpu_static_init(void);
+bool percpu_static_init(void);
 
 /** 动态分配指定尺寸与对齐要求的 Per-CPU 对象，返回窗口内偏移（强转为指针，失败返回 NULL） */
 void   *alloc_percpu_align(uint64 size, uint64 align);

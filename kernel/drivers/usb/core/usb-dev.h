@@ -112,7 +112,7 @@ typedef struct usb_dev_t{
     uint8                           hub_depth;      // 🌟 新增：记录当前设备处于第几层 (0=直连主板, 1=第一层Hub...)
 
     // Hub 专属特性 (非 Hub 时忽略)
-    boolean                         is_hub;        //1=hub 0=普通设备
+    bool                         is_hub;        //1=hub 0=普通设备
     uint8                           hub_num_ports; //hub端口数量
     uint8                           hub_mtt; //Multiple Transaction Translators - 多事务翻译器
     uint8                           hub_ttt;

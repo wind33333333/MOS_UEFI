@@ -311,7 +311,7 @@ int32 device_attach_class(device_t *dev, device_class_t *cls) {
         spin_unlock_irqrestore(&dev->lock, irq_flags);
         return 0;
     }
-    boolean has_old = (dev->dev_class != NULL) ? TRUE : FALSE;
+    bool has_old = (dev->dev_class != NULL) ? TRUE : FALSE;
     spin_unlock_irqrestore(&dev->lock, irq_flags);
 
     if (has_old == TRUE) {
@@ -462,7 +462,7 @@ int32 device_class_for_each(device_class_t *cls, int32 (*fn)(device_t *dev, void
  * 当准备添加新边 (supplier -> consumer) 时，调用 dev_dag_reaches_locked(consumer, supplier, 0)：
  * 若返回 TRUE，说明 consumer 已经是 supplier 的上游，加边必然成环，必须拒绝。
  */
-static boolean dev_dag_reaches_locked(device_t *start, device_t *target, uint32 depth) {
+static bool dev_dag_reaches_locked(device_t *start, device_t *target, uint32 depth) {
     if (start == target) {
         return TRUE;
     }
@@ -1077,7 +1077,7 @@ int32 driver_register(driver_t *drv) {
                               ? device_get(CONTAINER_OF(next_pos, device_t, bus_node))
                               : NULL;
         uint32       last_id  = cur->id;
-        boolean      need_try = (cur->state == DEV_STATE_REGISTERED && cur->driver == NULL)
+        bool      need_try = (cur->state == DEV_STATE_REGISTERED && cur->driver == NULL)
                               ? TRUE : FALSE;
 
         spin_unlock_irqrestore(&bus->lock, irq_flags);
@@ -1145,7 +1145,7 @@ void driver_unregister(driver_t *drv) {
                               ? device_get(CONTAINER_OF(next_pos, device_t, bus_node))
                               : NULL;
         uint32       last_id  = cur->id;
-        boolean      matched  = (cur->driver == drv) ? TRUE : FALSE;
+        bool      matched  = (cur->driver == drv) ? TRUE : FALSE;
 
         spin_unlock_irqrestore(&bus->lock, irq_flags);
 
