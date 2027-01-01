@@ -53,7 +53,7 @@ static bool platform_bus_match(device_t *dev, driver_t *drv) {
     }
 
     platform_device_t *pdev = to_platform_device(dev);
-    platform_driver_t *pdrv = CONTAINER_OF(drv, platform_driver_t, drv);
+    platform_driver_t *pdrv = to_platform_driver(drv);
 
     const char *dev_key = (pdev->compatible != NULL && pdev->compatible[0] != '\0')
                          ? pdev->compatible
@@ -62,7 +62,7 @@ static bool platform_bus_match(device_t *dev, driver_t *drv) {
     /* 1. 优先遍历驱动兼容表（支持同一驱动匹配多种硬件变体） */
     if (pdrv->match_table != NULL) {
         for (uint32 i = 0U; pdrv->match_table[i] != NULL; i++) {
-            if (asm_str_equal(dev_key, pdrv->match_table[i]) == TRUE) {
+            if (dev_str_equal(dev_key, pdrv->match_table[i]) == TRUE) {
                 return TRUE;
             }
         }
@@ -70,7 +70,7 @@ static bool platform_bus_match(device_t *dev, driver_t *drv) {
     }
 
     /* 2. 兜底回退：按名称精确匹配 */
-    return asm_str_equal(dev_key, drv->name);
+    return dev_str_equal(dev_key, drv->name);
 }
 
 /* =========================================================================
@@ -100,22 +100,28 @@ int32 platform_bus_init(void) {
 }
 
 /**
- * @brief 单次连续分配标准平台设备及其资源数组与只读平台元数据
+ * @brief 工厂构造并完整初始化标准平台设备（单次连续内存布局）
  *
  * 连续内存布局（全部按 8 字节边界自然对齐）：
  *   [ platform_device_t | dev_resource_t[num_resources] | platform_data (plat_data_size) ]
+ *
+ * 初始化顺序保证：
+ *   先调用 device_init_struct() 清零并建立通用基类不变式（ref_count = 1、哨兵链表初始化、
+ *   state = DEV_STATE_UNREGISTERED、bus = &platform_bus），随后再设置 dev.release 回调，
+ *   从而彻底避免注册阶段重复初始化冲掉析构回调的问题。
  */
-platform_device_t *platform_device_alloc(const char          *compatible,
-                                         const dev_resource_t *resources,
-                                         uint32                num_resources,
-                                         const void           *plat_data,
-                                         uint64                plat_data_size) {
+platform_device_t *platform_device_alloc(const platform_device_info_t *info) {
+    if (info == NULL || info->name == NULL || info->name[0] == '\0') {
+        PR_ERROR("[PLATFORM] platform_device_alloc failed: null info or empty device name.\n");
+        return NULL;
+    }
+
     uint64 head_size  = plat_align_up8((uint64)sizeof(platform_device_t));
-    uint64 res_bytes  = (resources != NULL && num_resources > 0U)
-                      ? plat_align_up8((uint64)num_resources * (uint64)sizeof(dev_resource_t))
+    uint64 res_bytes  = (info->resources != NULL && info->num_resources > 0U)
+                      ? plat_align_up8((uint64)info->num_resources * (uint64)sizeof(dev_resource_t))
                       : 0ULL;
-    uint64 data_bytes = (plat_data != NULL && plat_data_size > 0ULL)
-                      ? plat_align_up8(plat_data_size)
+    uint64 data_bytes = (info->plat_data != NULL && info->plat_data_size > 0ULL)
+                      ? plat_align_up8(info->plat_data_size)
                       : 0ULL;
 
     uint64 total_size = head_size + res_bytes + data_bytes;
@@ -127,21 +133,28 @@ platform_device_t *platform_device_alloc(const char          *compatible,
     }
 
     platform_device_t *pdev = (platform_device_t *)raw;
-    pdev->compatible  = compatible;
-    pdev->dev.release = platform_device_default_release;
 
-    /* 1. 拷贝硬件资源描述符数组至设备头之后 */
+    /* 1. 构造通用设备基类（设置名称、父指针、platform_bus 归属、ref_count=1 及全部链表头） */
+    device_init_struct(&pdev->dev, info->name, info->parent, &platform_bus);
+
+    /* 2. 绑定默认析构回调（放在 device_init_struct 之后，防止被重置为 NULL） */
+    pdev->dev.release = platform_device_default_release;
+    pdev->compatible  = info->compatible;
+
+    /* 3. 深拷贝硬件资源描述符数组至设备头之后 */
     if (res_bytes > 0ULL) {
         dev_resource_t *res_dst = (dev_resource_t *)(raw + head_size);
-        asm_mem_cpy(res_dst, resources, (uint64)num_resources * (uint64)sizeof(dev_resource_t));
+        asm_mem_cpy(res_dst,
+                      info->resources,
+                      (uint64)info->num_resources * (uint64)sizeof(dev_resource_t));
         pdev->resources     = res_dst;
-        pdev->num_resources = num_resources;
+        pdev->num_resources = info->num_resources;
     }
 
-    /* 2. 拷贝固件只读平台元数据至资源数组之后 */
+    /* 4. 深拷贝固件只读平台元数据至资源数组之后 */
     if (data_bytes > 0ULL) {
         void *data_dst = (void *)(raw + head_size + res_bytes);
-        asm_mem_cpy(data_dst, plat_data, plat_data_size);
+        asm_mem_cpy(data_dst, info->plat_data, info->plat_data_size);
         pdev->platform_data = data_dst;
     }
 
@@ -158,22 +171,16 @@ void platform_device_free(platform_device_t *pdev) {
 }
 
 /**
- * @brief 注册平台设备至 platform_bus 并自动触发驱动匹配绑定
+ * @brief 纯注册入口：将已构造完成的平台设备注册至设备树与 platform_bus 并触发驱动匹配
  *
- * 细节保护：
- *   device_init_struct() 会将 dev->release 重置为 NULL，因此本函数先暂存
- *   platform_device_alloc()（或调用方）预先设置的 release 析构回调，初始化完毕后安全回填，
- *   确保即便 probe() 内部发生异常或立即注销，对象析构回调也始终有效。
+ * @note  调用前 pdev 必须已由 platform_device_alloc() 完成构造（含名称与 platform_bus 归属）；
+ *        本函数不做任何结构体重置操作，直接透传给 device_register()。
  */
-int32 platform_device_register(platform_device_t *pdev, const char *name, device_t *parent) {
-    if (pdev == NULL || name == NULL || name[0] == '\0') {
-        PR_ERROR("[PLATFORM] platform_device_register failed: invalid args.\n");
+int32 platform_device_register(platform_device_t *pdev) {
+    if (pdev == NULL || pdev->dev.name[0] == '\0' || pdev->dev.bus != &platform_bus) {
+        PR_ERROR("[PLATFORM] platform_device_register failed: uninitialized or non-platform device.\n");
         return -1;
     }
-
-    void (*saved_release)(device_t *dev) = pdev->dev.release;
-    device_init_struct(&pdev->dev, name, parent, &platform_bus);
-    pdev->dev.release = saved_release;
 
     return device_register(&pdev->dev);
 }

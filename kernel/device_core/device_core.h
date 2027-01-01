@@ -89,7 +89,7 @@ typedef struct {
     uint32              flags; /* 资源属性位掩码（如 WC/UC 缓存属性、电平/边沿触发标志） */
     uint64              start; /* 区间起始物理地址或起始中断号 */
     uint64              end;   /* 区间结束物理地址或结束中断号（单点资源时 end == start） */
-    const char        *name;  /* 可读资源标签（用于调试与日志打印，如 "ioapic-mmio"） */
+    const char          *name;  /* 可读资源标签（用于调试与日志打印，如 "ioapic-mmio"） */
 } dev_resource_t;
 
 /**
@@ -323,6 +323,15 @@ static inline void dev_set_drvdata(device_t *dev, void *data) {
  */
 static inline void *dev_get_drvdata(const device_t *dev) {
     return (dev != NULL) ? dev->driver_data : NULL;
+}
+
+/**
+ * @brief 内核专用安全字符串判等（专用于总线 match / 设备名 / 兼容字符串匹配）
+ *
+ * @return bool 两串均非 NULL 且内容完全一致返回 TRUE；任一为 NULL 或内容不同均返回 FALSE
+ */
+static inline bool dev_str_equal(const char *a, const char *b) {
+    return (asm_strcmp(a, b) == 0) ? TRUE : FALSE;
 }
 
 /* =========================================================================

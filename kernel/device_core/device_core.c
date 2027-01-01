@@ -99,7 +99,7 @@ int32 bus_register(bus_t *bus) {
     /* 禁止重复注册同名总线 */
     LIST_FOR_EACH(pos, &g_dev_core.bus_list) {
         bus_t *existing = CONTAINER_OF(pos, bus_t, bus_node);
-        if (asm_str_equal(existing->name, bus->name) == TRUE) {
+        if (dev_str_equal(existing->name, bus->name) == TRUE) {
             spin_unlock_irqrestore(&g_dev_core.lock, irq_flags);
             PR_ERROR("[DEV] bus_register duplicate bus name '%s'.\n", bus->name);
             return -1;
@@ -134,7 +134,7 @@ bus_t *bus_find_by_name(const char *name) {
 
     LIST_FOR_EACH(pos, &g_dev_core.bus_list) {
         bus_t *bus = CONTAINER_OF(pos, bus_t, bus_node);
-        if (asm_str_equal(bus->name, name) == TRUE) {
+        if (dev_str_equal(bus->name, name) == TRUE) {
             spin_unlock_irqrestore(&g_dev_core.lock, irq_flags);
             return bus;
         }
@@ -250,7 +250,7 @@ int32 device_class_register(device_class_t *cls) {
 
     LIST_FOR_EACH(pos, &g_dev_core.class_list) {
         device_class_t *existing = CONTAINER_OF(pos, device_class_t, class_node);
-        if (asm_str_equal(existing->name, cls->name) == TRUE) {
+        if (dev_str_equal(existing->name, cls->name) == TRUE) {
             spin_unlock_irqrestore(&g_dev_core.lock, irq_flags);
             PR_ERROR("[DEV] device_class_register duplicate class '%s'.\n", cls->name);
             return -1;
@@ -282,7 +282,7 @@ device_class_t *device_class_find_by_name(const char *name) {
 
     LIST_FOR_EACH(pos, &g_dev_core.class_list) {
         device_class_t *cls = CONTAINER_OF(pos, device_class_t, class_node);
-        if (asm_str_equal(cls->name, name) == TRUE) {
+        if (dev_str_equal(cls->name, name) == TRUE) {
             spin_unlock_irqrestore(&g_dev_core.lock, irq_flags);
             return cls;
         }

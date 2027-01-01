@@ -48,6 +48,25 @@ typedef struct {
     const char *const *match_table; /* 以 NULL 结尾的 compatible 字符串匹配表（可置 NULL 退回按名匹配） */
 } platform_driver_t;
 
+
+/**
+ * @brief 平台设备构造配置描述符（用于向 platform_device_alloc() 传递构造参数）
+ *
+ * 设计意图（对齐 Linux struct platform_device_info）：
+ *   - 将原本 7 个位置参数收口为单一栈上结构体，配合 C99 指定初始化器（.field = val）使用；
+ *   - 可选字段（parent / compatible / resources / plat_data）未填写时自动零初始化；
+ *   - 后续新增 NUMA、DMA 掩码等扩展属性时无需改动现有枚举层调用签名。
+ */
+typedef struct {
+    const char          *name;           /* 必填：设备实例名（非空，如 "ioapic0", "hpet0"） */
+    device_t             *parent;         /* 可选：父设备指针（省略/NULL 则注册时自动挂入 root） */
+    const char          *compatible;     /* 可选：兼容匹配字符串（须具静态生命周期，如 "x86,ioapic"） */
+    const dev_resource_t *resources;      /* 可选：硬件资源描述数组（将被深拷贝） */
+    uint32                num_resources;  /* 可选：resources 数组条目数 */
+    const void           *plat_data;      /* 可选：固件附加只读元数据指针（将被深拷贝） */
+    uint64                plat_data_size; /* 可选：plat_data 字节大小 */
+} platform_device_info_t;
+
 /** 全局唯一平台总线实例（在 platform_bus.c 中定义，由 device_core_init() 注册） */
 extern bus_t platform_bus;
 
@@ -58,6 +77,11 @@ extern bus_t platform_bus;
 /** 由基类 device_t* 还原第 2 层 platform_device_t*（全系统仅有这一层 CONTAINER_OF） */
 static inline platform_device_t *to_platform_device(device_t *dev) {
     return (dev != NULL) ? CONTAINER_OF(dev, platform_device_t, dev) : NULL;
+}
+
+/** 由基类 driver_t* 还原第 2 层 platform_driver_t*（全系统仅有这一层 CONTAINER_OF） */
+static inline platform_driver_t *to_platform_driver(driver_t *drv) {
+    return (drv != NULL) ? CONTAINER_OF(drv, platform_driver_t, drv) : NULL;
 }
 
 /** 绑定驱动私有上下文到平台设备（本质透传 dev_set_drvdata(&pdev->dev, data)） */
@@ -85,25 +109,23 @@ static inline const void *platform_get_platdata(const platform_device_t *pdev) {
 int32 platform_bus_init(void);
 
 /**
- * @brief 工厂分配标准平台设备（单次连续内存：platform_device_t + resources[] + platform_data）
+ * @brief 工厂构造并完整初始化标准平台设备（单次连续内存：platform_device_t + resources[] + platform_data）
  *
- * 说明：
- *   - 将设备头、资源描述符数组、固件只读元数据拷贝到同一块连续堆内存中，减少堆碎片；
- *   - 自动绑定默认析构回调（ref_count 归零时一键 kfree 整块内存），调用方无需手写 release；
- *   - 返回后直接调用 platform_device_register() 即可入树并触发 match -> probe。
+ * 完成动作：
+ *   1. 校验 info 非空且 info->name 非空；
+ *   2. 分配单块 8 字节对齐连续堆内存，减少堆碎片；
+ *   3. 调用 device_init_struct(&pdev->dev, info->name, info->parent, &platform_bus) 完成基类构造
+ *      （初始 ref_count = 1，所有内部链表头初始化完毕，所属总线固定为 platform_bus）；
+ *   4. 紧接着绑定默认析构回调 release（ref_count 归零时一键 kfree 整块内存）；
+ *   5. 深拷贝硬件资源数组 resources[] 与只读固件元数据 plat_data。
  *
- * @param compatible     平台兼容匹配字符串（指针须具静态生命周期，如 "x86,ioapic"）
- * @param resources      硬件资源描述数组（将被深拷贝，可传 NULL 且 num_resources=0）
- * @param num_resources  resources 数组条目数
- * @param plat_data      固件附加只读元数据指针（将被深拷贝，可传 NULL 且 plat_data_size=0）
- * @param plat_data_size plat_data 字节大小
- * @return platform_device_t* 分配成功返回设备指针，失败返回 NULL
+ * 调用方在拿到返回指针后，可直接调用单参数 platform_device_register(pdev) 完成入树与匹配；
+ * 若在注册前或注册失败时需要回滚，调用 platform_device_free(pdev) 即可安全归还引用并释放内存。
+ *
+ * @param info 指向栈上/只读配置描述符 platform_device_info_t 的指针（函数返回后即可销毁）
+ * @return platform_device_t* 构造成功返回完整设备指针，参数非法或内存不足返回 NULL
  */
-platform_device_t *platform_device_alloc(const char          *compatible,
-                                         const dev_resource_t *resources,
-                                         uint32                num_resources,
-                                         const void           *plat_data,
-                                         uint64                plat_data_size);
+platform_device_t *platform_device_alloc(const platform_device_info_t *info);
 
 /**
  * @brief 释放尚未注册的 platform_device_t（若已注册成功请改用 platform_device_unregister）
@@ -111,15 +133,17 @@ platform_device_t *platform_device_alloc(const char          *compatible,
 void platform_device_free(platform_device_t *pdev);
 
 /**
- * @brief 初始化并注册平台设备至 platform_bus（自动挂载设备树并触发 match -> probe）
+ * @brief 纯注册入口：将已由 platform_device_alloc() 构造好的平台设备注册进设备树与 platform_bus
  *
- * @param pdev   由 platform_device_alloc() 分配或静态构造的平台设备
- * @param name   设备实例名（如 "ioapic0", "hpet0"）
- * @param parent 父设备指针（传 NULL 自动挂载在全局虚拟根 root 下）
+ * 职责说明：
+ *   - 本函数不再调用 device_init_struct()，也不会篡改设备名、父节点或 release 回调；
+ *   - 校验设备已归属 platform_bus 且名称非空后，直接转调 device_register(&pdev->dev)
+ *     完成挂载与自动 match -> probe。
+ *
+ * @param pdev 由 platform_device_alloc() 构造的平台设备指针
  * @return int32 注册成功返回 0，参数非法或注册失败返回 -1
- * @note  本函数会自动保留调用方（或 platform_device_alloc）预先设置的 dev.release 回调。
  */
-int32 platform_device_register(platform_device_t *pdev, const char *name, device_t *parent);
+int32 platform_device_register(platform_device_t *pdev);
 
 /** 注销平台设备（级联卸载子设备、清理 DAG 边、摘功能类、调用 remove 并释放引用） */
 void platform_device_unregister(platform_device_t *pdev);

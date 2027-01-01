@@ -945,17 +945,6 @@ static inline int32 asm_strncmp(const char *first, const char *second, uint64 co
     return res;
 }
 
-/**
- * @brief 内核专用安全字符串判等（专用于总线 match / 设备名 / 兼容字符串匹配）
- *
- * @return bool 两串均非 NULL 且内容完全一致返回 TRUE；任一为 NULL 或内容不同均返回 FALSE
- */
-static inline bool asm_str_equal(const char *a, const char *b) {
-    if (a == NULL || b == NULL) {
-        return FALSE;
-    }
-    return (asm_strcmp(a, b) == 0) ? TRUE : FALSE;
-}
 
 /** 从指定端口读取一个字节 */
 static inline uint8 asm_io_in8(uint16 port) {
